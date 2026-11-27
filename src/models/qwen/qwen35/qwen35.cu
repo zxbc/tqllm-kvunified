@@ -711,7 +711,7 @@ __global__ void kv_fakequant_k(__nv_bfloat16 * x0, int ts, int kvheads, int dim,
 // word 4c + l / 2, half l % 2, holds the nibbles of dims 32c + 8j + l, j = 0..3: one PV fragment lane's values).
 template <bool VL>
 __global__ void cache_write_multi_turbo4_k_k(const __nv_bfloat16 * k0, int ts, tqllm_cuda::Turbo4K256 * kc,
-                                             const int * dpos0, int kvheads, int dim) {
+                                             const int * dpos0, int kvheads, int dim, const int64_t * pg, int64_t kv_page) {
     const int d = threadIdx.x, sub = blockIdx.x % (dim / 128), kh = blockIdx.x / (dim / 128), tkn = blockIdx.y;
     const int pos = *dpos0 + tkn;
     __shared__ float x[128], scratch[128];
@@ -748,7 +748,9 @@ __global__ void cache_write_multi_turbo4_k_k(const __nv_bfloat16 * k0, int ts, t
         if (d < offset) scratch[d] += scratch[d + offset];
         __syncthreads();
     }
-    tqllm_cuda::Turbo4K256 * rec = kc + int64_t(pos) * kvheads + kh;
+    tqllm_cuda::Turbo4K256 * rec = pg ? reinterpret_cast<tqllm_cuda::Turbo4K256 *>(pg[pos / kv_page]) +
+                                   int64_t(pos % kv_page) * kvheads + kh
+                                   : kc + int64_t(pos) * kvheads + kh;
     if (d < 16) {  // words 16 sub .. 16 sub + 15
         const int kbl = d / 4, tg = d % 4;
         uint32_t word = 0;
@@ -766,7 +768,7 @@ __global__ void cache_write_multi_turbo4_k_k(const __nv_bfloat16 * k0, int ts, t
 
 // Grid (kvheads * (dim / 128), n), 128 threads per vector.
 __global__ void cache_write_multi_turbo3_v_k(const __nv_bfloat16 * v0, int ts, tqllm_cuda::Turbo3V256 * vc,
-                                             const int * dpos0, int kvheads, int dim) {
+                                             const int * dpos0, int kvheads, int dim, const int64_t * pg, int64_t kv_page) {
     const int d = threadIdx.x, sub = blockIdx.x % (dim / 128), kh = blockIdx.x / (dim / 128), tkn = blockIdx.y;
     const int pos = *dpos0 + tkn;
     const int64_t input = int64_t(tkn) * ts + kh * dim + sub * 128;
@@ -809,7 +811,9 @@ __global__ void cache_write_multi_turbo3_v_k(const __nv_bfloat16 * v0, int ts, t
         if (d < offset) scratch[d] += scratch[d + offset];
         __syncthreads();
     }
-    tqllm_cuda::Turbo3V256 * rec = vc + int64_t(pos) * kvheads + kh;
+    tqllm_cuda::Turbo3V256 * rec = pg ? reinterpret_cast<tqllm_cuda::Turbo3V256 *>(pg[pos / kv_page]) +
+                                   int64_t(pos % kv_page) * kvheads + kh
+                                   : vc + int64_t(pos) * kvheads + kh;
     __syncthreads();
     if (d < 12) {  // words 12 sub .. 12 sub + 11 hold chunks 4 sub .. 4 sub + 3 (this 128-value half)
         uint32_t word = 0;
@@ -997,10 +1001,11 @@ void cache_write_multi_q8_turbo3v(const __nv_bfloat16 * k0, const __nv_bfloat16 
 }
 
 void cache_write_multi_t4k_turbo3v(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Turbo4K256 * kc,
-                                   Turbo3V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t s) {
+                                   Turbo3V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t s,
+                                   const int64_t * kpg, const int64_t * vpg, int64_t kv_page) {
     if (dim != 256) throw std::invalid_argument("cache_write_multi_t4k_turbo3v: head_dim must be 256");
-    cache_write_multi_turbo4_k_k<false><<<dim3(kvheads * (dim / 128), n), 128, 0, s>>>(k0, ts, kc, dpos0, kvheads, dim);
-    cache_write_multi_turbo3_v_k<<<dim3(kvheads * (dim / 128), n), 128, 0, s>>>(v0, ts, vc, dpos0, kvheads, dim);
+    cache_write_multi_turbo4_k_k<false><<<dim3(kvheads * (dim / 128), n), 128, 0, s>>>(k0, ts, kc, dpos0, kvheads, dim, kpg, kv_page);
+    cache_write_multi_turbo3_v_k<<<dim3(kvheads * (dim / 128), n), 128, 0, s>>>(v0, ts, vc, dpos0, kvheads, dim, vpg, kv_page);
 }
 
 void kv_fakequant(__nv_bfloat16 * x, int ts, int n, int kvheads, int dim, int mode, cudaStream_t s) {
@@ -1009,10 +1014,11 @@ void kv_fakequant(__nv_bfloat16 * x, int ts, int n, int kvheads, int dim, int mo
 }
 
 void cache_write_multi_t4kv(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Turbo4K256 * kc,
-                            Turbo4K256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t s) {
+                            Turbo4K256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t s,
+                            const int64_t * kpg, const int64_t * vpg, int64_t kv_page) {
     if (dim != 256) throw std::invalid_argument("cache_write_multi_t4kv: head_dim must be 256");
-    cache_write_multi_turbo4_k_k<false><<<dim3(kvheads * (dim / 128), n), 128, 0, s>>>(k0, ts, kc, dpos0, kvheads, dim);
-    cache_write_multi_turbo4_k_k<true><<<dim3(kvheads * (dim / 128), n), 128, 0, s>>>(v0, ts, vc, dpos0, kvheads, dim);
+    cache_write_multi_turbo4_k_k<false><<<dim3(kvheads * (dim / 128), n), 128, 0, s>>>(k0, ts, kc, dpos0, kvheads, dim, kpg, kv_page);
+    cache_write_multi_turbo4_k_k<true><<<dim3(kvheads * (dim / 128), n), 128, 0, s>>>(v0, ts, vc, dpos0, kvheads, dim, vpg, kv_page);
 }
 
 } // namespace tqllm_cuda

@@ -29,10 +29,10 @@ struct KvTq3kTq2v final : KvFormat {
         auto * k3 = static_cast<tqllm_cuda::Tq3KV256 *>(a.kc);
         auto * v2 = static_cast<tqllm_cuda::Tq2V256 *>(a.vc);
         tqllm_cuda::cache_write_multi_tq3k_tq2v(a.k0, a.k0 + a.kvheads * a.head_dim, a.ts, a.n, k3, v2, a.dpos,
-                                                a.kvheads, a.head_dim, a.stream);
+                                                a.kvheads, a.head_dim, a.stream, a.kc_pages, a.vc_pages, a.kv_page);
         tqllm_cuda::attention_kv_split(tqllm_cuda::KvCodec::Tq3, tqllm_cuda::KvCodec::Tq2s, a.q, k3, v2,
                                        a.o, a.part, a.dpos + 1, a.n, a.heads, a.kvheads, a.scale, a.n > a.nver ? 1 : a.split, a.stream, a.par, a.dep,
-                                       nullptr, nullptr, 0, false, a.part_floats);
+                                       nullptr, nullptr, 0, false, a.part_floats, a.kc_pages, a.vc_pages, a.kv_page);
     }
 };
 }  // namespace

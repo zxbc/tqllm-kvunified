@@ -21,7 +21,8 @@ __device__ __forceinline__ void ldsm_x4_t(uint32_t (&r)[4], const void * p) {
 __global__ void __launch_bounds__(fap::NW * 32, 1) attn_t4kv_prefill_k(const __nv_bfloat16 * q, const uint8_t * kc,
                                                                        const uint8_t * vc, __nv_bfloat16 * y,
                                                                        const int * dseq0, int nq, int heads, int kvheads,
-                                                                       float scale) {
+                                                                       float scale, const int64_t * kpg = nullptr, const int64_t * vpg = nullptr,
+                                                                       int64_t kv_page = 0) {
     using namespace fap;
     constexpr int RB = ctv::K4B;  // 132-byte Turbo4 record
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -85,8 +86,12 @@ __global__ void __launch_bounds__(fap::NW * 32, 1) attn_t4kv_prefill_k(const __n
     auto load = [&](int t0) {
         const int p = t0 + lk;
         if (p < key_end) {
-            const uint32_t * rk = reinterpret_cast<const uint32_t *>(kc + (int64_t(p) * kvheads + kh) * RB);
-            const uint32_t * rv = reinterpret_cast<const uint32_t *>(vc + (int64_t(p) * kvheads + kh) * RB);
+            const uint8_t * kb = kpg ? reinterpret_cast<const uint8_t *>(kpg[p / kv_page]) + int64_t(p % kv_page) * kvheads * RB
+                                 : kc + int64_t(p) * kvheads * RB;
+            const uint8_t * vb = vpg ? reinterpret_cast<const uint8_t *>(vpg[p / kv_page]) + int64_t(p % kv_page) * kvheads * RB
+                                 : vc + int64_t(p) * kvheads * RB;
+            const uint32_t * rk = reinterpret_cast<const uint32_t *>(kb + kh * RB);
+            const uint32_t * rv = reinterpret_cast<const uint32_t *>(vb + kh * RB);
 #pragma unroll
             for (int i = 0; i < 4; ++i) kr[i] = __ldg(rk + 1 + 4 * lc + i), vr[i] = __ldg(rv + 1 + 4 * lc + i);
             ksw = __ldg(rk), vsw = __ldg(rv);

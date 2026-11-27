@@ -58,13 +58,14 @@ struct KvSplit final : KvFormat {
         return size_t(c) * kvh * v.row_bytes;
     }
     void write_and_attend(const KvStep & a) const override {
-        tqllm_cuda::cache_write_kv_side(k.id, a.k0, a.ts, a.n, a.kc, a.dpos, a.kvheads, a.head_dim, a.stream);
+        tqllm_cuda::cache_write_kv_side(k.id, a.k0, a.ts, a.n, a.kc, a.dpos, a.kvheads, a.head_dim, a.stream,
+        a.kc_pages, a.kv_page);
         tqllm_cuda::cache_write_kv_side(v.id, a.k0 + a.kvheads * a.head_dim, a.ts, a.n, a.vc, a.dpos, a.kvheads, a.head_dim,
-                                        a.stream);
+                                        a.stream, a.vc_pages, a.kv_page);
         tqllm_cuda::attention_kv_split(k.id, v.id, a.q, a.kc, a.vc, a.o, a.part, a.dpos + 1, a.n, a.heads, a.kvheads, a.scale,
                                        a.n > a.nver ? 1 : a.split, a.stream, a.par, a.dep,
                                        static_cast<const tqllm_cuda::KvCompactSeg *>(a.compact), a.par ? a.qsa_sel : nullptr, a.qsa_from,
-                                       a.qsa_mixed, a.part_floats);
+                                       a.qsa_mixed, a.part_floats, a.kc_pages, a.vc_pages, a.kv_page);
     }
 };
 }  // namespace

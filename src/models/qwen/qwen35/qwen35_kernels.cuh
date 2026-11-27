@@ -179,12 +179,14 @@ void kv_fakequant(__nv_bfloat16 * x, int ts, int n, int kvheads, int dim, int mo
 void attention_tq3kv(const __nv_bfloat16 * q, const Tq3KV256 * kc, const Tq3KV256 * vc, __nv_bfloat16 * y, float * part,
                      const int * dseq0, int nq, int heads, int kvheads, float scale, int nsplit, cudaStream_t);
 void cache_write_multi_tq3kv(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Tq3KV256 * kc,
-                             Tq3KV256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t);
+                             Tq3KV256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t,
+                             const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 void attention_tq3k_tq2v(const __nv_bfloat16 * q, const Tq3KV256 * kc, const Tq2V256 * vc, __nv_bfloat16 * y,
                          float * part, const int * dseq0, int nq, int heads, int kvheads, float scale, int nsplit,
                          cudaStream_t);
 void cache_write_multi_tq3k_tq2v(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Tq3KV256 * kc,
-                                 Tq2V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t);
+                                 Tq2V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t,
+                                 const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 // Split cache: K and V codecs chosen independently (same attention kernel, codec policies per side; head_dim 256).
 // Tq3: TQ3_0 record (Tq3KV256). Tq2s: scalar 2-bit V record (Tq2V256), V only. Q8 / Q4: rotated Q8KV256 / Q4KV256.
 enum class KvCodec : int { Tq3 = 0, Tq2s = 1, Q8 = 2, Q4 = 3, Tcq2 = 4, Tcq3 = 5 };  // Tcq2: Tcq2V256, V only; Tcq3: Tcq3K256, K only
@@ -225,13 +227,15 @@ void attention_kv_split(KvCodec kcodec, KvCodec vcodec, const __nv_bfloat16 * q,
                         // QSA rows of a two-part verify block (qwen35_qsa.cuh): selected blocks [nq][512]; a row whose
                         // split point is >= qsa_from attends to them; qsa_mixed: the block crosses qsa_from
                         const int32_t * qsa_sel = nullptr, int qsa_from = 0, bool qsa_mixed = false,
-                        size_t part_cap = 0);  // floats at part; prefill chunks split long prefixes when it has room
+                        size_t part_cap = 0, const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr,
+                        int64_t kv_page = 0);  // floats at part; prefill chunks split long prefixes when it has room
 // floats of attention partials that prefill chunks of up to nbuf tokens use for key splits (attention_kv_split part_cap)
 size_t kv_prefill_partial_floats(int nbuf, int heads, int kvheads);
 void cache_write_kv_side(KvCodec codec, const __nv_bfloat16 * x0, int ts, int n, void * c, const int * dpos0, int kvheads,
-                         int dim, cudaStream_t);
+                         int dim, cudaStream_t, const int64_t * pg = nullptr, int64_t kv_page = 0);
 void cache_write_multi_t4kv(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Turbo4K256 * kc,
-                            Turbo4K256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t);
+                            Turbo4K256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t,
+                            const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 // QSA rows of a chain verify block on the turbo KV formats (one-part attention): a row whose split point is >= from
 // attends to its selected blocks, then the positions from its split point to itself. kind: 0 int8 K + Turbo3 V (ksc:
 // the K scales), 1 Turbo4 K + Turbo3 V, 2 Turbo4 K + Turbo4 V
@@ -240,17 +244,21 @@ void attention_ctv_qsa(int kind, const __nv_bfloat16 * q, const void * kc, const
                        const int32_t * sel, int from, bool mixed);
 void attention_mq256_t4kv(const __nv_bfloat16 * q, const Turbo4K256 * kc, const Turbo4K256 * vc, __nv_bfloat16 * y,
                           float * part, const int * dseq0, int nq, int heads, int kvheads, float scale, int nsplit,
-                          cudaStream_t, int query_offset = 0);
+                          cudaStream_t, int query_offset = 0, const int64_t * kc_pages = nullptr,
+                          const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 // Prefill form: all nq queries of a chunk in one launch (FA-style, 128 rows per block, K/V tiles decoded once per
 // block); nsplit and part are used only by the old path (TQLLM_PREFILL_ATTN_OLD=1).
 void attention_mq256_t4kv_prefill(const __nv_bfloat16 * q, const Turbo4K256 * kc, const Turbo4K256 * vc,
                                   __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int heads, int kvheads,
-                                  float scale, int nsplit, cudaStream_t);
+                                  float scale, int nsplit, cudaStream_t, const int64_t * kc_pages = nullptr,
+                                  const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 void cache_write_multi_t4k_turbo3v(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Turbo4K256 * kc,
-                                   Turbo3V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t);
+                                   Turbo3V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t,
+                                   const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 void attention_mq256_t4k_turbo3v(const __nv_bfloat16 * q, const Turbo4K256 * kc, const Turbo3V256 * vc,
                                  __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int heads, int kvheads,
-                                 float scale, int nsplit, cudaStream_t, int query_offset = 0);
+                                 float scale, int nsplit, cudaStream_t, int query_offset = 0, const int64_t * kc_pages = nullptr,
+                                 const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 void attention_mq256_q8_turbo3v(const __nv_bfloat16 * q, const int8_t * kc, const Turbo3V256 * vc, const __half * ksc,
                                __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int heads, int kvheads,
                                float scale, int nsplit, cudaStream_t, int query_offset = 0);

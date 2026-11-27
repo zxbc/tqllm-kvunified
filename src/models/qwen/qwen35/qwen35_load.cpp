@@ -391,7 +391,7 @@ void Qwen35Engine::qsa_setup() {
         why = "this KV format has no QSA rows";
     else if (kv_staged && !kvf->qsa_host_ok()) why = "this KV format cannot read its staged host KV tail in place";
     else if (opt.kv_compact > 0) why = "--kv-compact";
-    else if (std::string(kv_store_policy(opt.kv_store)->name()) != "flat") why = "a paged KV store (flat KV only so far)";
+    else if (std::string(kv_store_policy(opt.kv_store)->name()) != "flat") why = "a paged KV store (the QSA rows are flat-only)";
     else if (int64_t(context_) <= qsa.from + 64) why = nullptr;  // no row can reach `from`: nothing to say
     if (why || int64_t(context_) <= qsa.from + 64) {
         if (why) std::fprintf(stderr, "tqllm: QSA indexers in the file, attention stays dense: %s\n", why);
@@ -436,9 +436,9 @@ void Qwen35Engine::alloc_seq_state() {
         const int64_t host = std::min<int64_t>(std::max(0L, opt.kv_host), context_);
         if (paged) {  // Phase 1 of the KV-unified port: BF16 KV, all device-resident, head_dim 256
             if (host) throw std::runtime_error(std::string("--kv-store ") + kvs->name() + ": --kv-host is flat-only so far");
-            if (kvf->compressed())
+            if (kvf->compressed() && std::string(kvf->name()) == "q8k-turbo3v")
                 throw std::runtime_error(std::string("--kv-store ") + kvs->name() +
-                                         ": paged attention reads BF16 KV only so far");
+                                         ": paged pages hold self-contained KV records so far; q8k-turbo3v keeps its scale block flat");
             if (cfg.head_dim != 256) throw std::runtime_error(std::string("--kv-store ") + kvs->name() + ": flat KV only so far");
         }
         // staged: the newest positions stay in a device window (>= 2048: a prefill chunk plus a verify block always

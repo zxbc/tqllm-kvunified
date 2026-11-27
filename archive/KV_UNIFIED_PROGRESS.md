@@ -4,10 +4,11 @@ Work log for the branch-sharing KV cache port, Phase 1 (paged KV reads in the qw
 Companion to the design doc in `archive/` (do not reference its file name from build/source files;
 `test_archive_not_referenced` fails on such references).
 
-Status: 2026-11-27 — increment A (plumbing) and increment B (BF16 paged kernels + writers + guards +
-`qwen35_paged` test) VERIFIED on the host: build PASS, no-model ctest 11/11, `state_roundtrip` PASS,
-`qwen35_paged` PASS (paged == flat tokens), paged tqserve starts. Next: increment C (self-contained
-compressed formats).
+Status: 2026-11-27 — increments A (plumbing) and B (BF16 paged kernels + writers + guards + `qwen35_paged`
+test) VERIFIED on the host: build PASS, no-model ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS
+(paged == flat tokens), paged tqserve starts. Increment C (self-contained compressed formats) implemented;
+pending host round-trip 5 (`qwen35_paged` across bf16, tq3, tq3/tq2s, tq3k-tq2v, t4kv, t4k-turbo3v, q8/tcq2,
+tcq3/tcq2).
 
 ## Scope (design doc, Phase 1)
 
@@ -122,11 +123,44 @@ call site is untouched. The paged branch is always `pages ? per-position page ba
   MTP chains are unaffected: the MTP layer KV is flat buffers (pages null), and the target's chain verify
   uses the two-part `attn_mq_k` (blk = 1) + `attn_blk_k`, both paged.
 
+## Compressed formats (increment C)
+
+Every `KvSplit` codec and the turbo formats whose records are self-contained: the paged in-page layout is
+the flat layout itself, only the base pointer becomes per-page. Same trailing-page-params pattern as
+increment B; every flat call site (QSA branches, host wrappers, tests) untouched.
+
+- `kv_tq3.cu` — `attn_tq3kv_k` (the shared codec kernel: per-key page base after the SEL remap; the VQ fast
+  branch `attn_vq_k` / `attn_v48_k` stays flat-only and is bypassed under paged by a `!kpg` condition —
+  the generic path does the same arithmetic), `attn_blk_codec_k` (per-slot page base; the chain2
+  merge kernel), `blk_merge`, `tq3_launch`, `tq3_prefill` (PF_KEYS prefill shape), and
+  `attention_kv_split` / `attention_kc_vc` (defensive throw for paged + QSA rows or a stand-in segment —
+  both flat-only; the live paged paths are the plain and the chain2-`par` paths). Writers:
+  `cache_write_multi_tq3_k`, `cache_write_multi_tq2v_v`, `cache_write_multi_qn` (q8/q4), `cache_write_tcq`
+  (tcq2/tcq3) and the `cache_write_kv_side` / `cache_write_multi_tq3kv` / `cache_write_multi_tq3k_tq2v`
+  host wrappers — all per-token `pages[pos / page] + (pos % page) * rowstride` stores.
+- `attention_ctv.inc` — `attn_ctv_k`: the Turbo4-K `stage_k` branch and `stage_v` get the per-key page
+  base (T3V and T4V records alike); the Q8-K staging branch (with its separate scale array) stays
+  flat-only — it belongs to `q8k-turbo3v` (increment D).
+- `attention_fap.inc` — `attn_t4kv_prefill_k` (the FA-style prefill kernel): the tile loader takes the
+  page of each key.
+- `attention_fab.inc` — `ctv_launch` (page-size guard, pages to the kernel), and the
+  `attention_mq256_t4k_turbo3v` / `attention_mq256_t4kv` / `attention_mq256_t4kv_prefill` wrappers.
+  `attention_mq256_q8_turbo3v` stays flat-only (D).
+- `qwen35.cu` — `cache_write_multi_turbo4_k_k` (the templated Turbo4 writer; one store line serves K and V)
+  and `cache_write_multi_turbo3_v_k`, plus the `cache_write_multi_t4k_turbo3v` / `cache_write_multi_t4kv`
+  host wrappers.
+- `qwen35_kernels.cuh` — the nine public declarations extended with defaulted page params.
+- Format structs (`kv_split.cpp`, `kv_turbo.cpp`, `kv_tq3k_tq2v.cpp`, `kv_tq3.cpp`) — pass the `KvStep`
+  page fields to their writers and attention (K side `a.kc_pages`, V side `a.vc_pages`, both from the
+  `KvRef.pages` plumbing of increment A, which fills the same `KvStep` that drives `write_and_attend`).
+- `qwen35_load.cpp` — the paged guard now throws only for `q8k-turbo3v` (the one registered format whose
+  flat layout is not self-contained: a separate scale block); the QSA `why` message updated.
+
 | # | content | verified |
 |---|---|---|
 | A | plumbing above; flat untouched | host: build + flat ctest (round-trip 3: ctest 11/11, `state_roundtrip` PASS). The first `qwen35_paged` run segfaulted in the page-table fill (host stores into device memory) — fixed in `ccb9f7e` |
 | B | the kernels, writers and guards above; `qwen35_paged` test | host (round-trip 4): build PASS, ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS (paged == flat tokens, 3.29 s), paged tqserve starts |
-| C | self-contained compressed formats (t4k / t4kv / tq3 / tq2): reader + writer paged addressing | host: `qwen35_paged` with `TQLLM_KV=tq3` (and friends) |
+| C | self-contained compressed formats (t4k / t4kv / tq3 / tq2 / q8 / q4 / tcq2 / tcq3): reader + writer paged addressing (detail below) | implemented 2026-11-27; pending host round-trip 5 |
 | D | `q8k-turbo3v`: interleaved paged row (data + scales), writer and reader together | host: `qwen35_paged` with `TQLLM_KV=q8k-turbo3v` |
 
 Out of Phase 1 scope, deliberately: QSA / TqCache-compact / staged (flat-only with the existing warnings),
@@ -141,7 +175,9 @@ exit 77 without the model). Two engines over the same > 256-token prompt (60-not
 `opt.kv_store = "flat"` vs `"paged"`, `opt.kv = "bf16"` (pinned: paged reads BF16 only in Phase 1, and the
 comparison must share the format), `opt.kv_host = 0`, context 1024 (= 4 pages of 256), 48 greedy tokens
 via `select_slot(0)` + the `spec_begin` / `spec_advance` / `spec_finish` loop. The token lists must be
-identical. Variants for increments C/D select the KV format.
+identical. The KV format is `TQLLM_KV` (default bf16); the two engines share it. The host script runs it
+for each format increment C supports (bf16, tq3, tq3/tq2s, tq3k-tq2v, t4kv, t4k-turbo3v, q8/tcq2, tcq3/tcq2);
+increment D adds q8k-turbo3v.
 
 Coverage note: the 0.8B Q8_0 test model's weights are not TQ3_4S / BF16, so `step()` routes to
 `verify(1) + commit(1)` — the test exercises the fab prefill, `attn_mq_k` (blk = 1, chain2 two-part) +
@@ -163,7 +199,9 @@ increment is verified on the GPU host.
 - The script unpacks the tarball to `~/kvunify/src`, builds with the repo's own base image
   (`nvidia/cuda:13.0.1-devel-ubuntu24.04`, tests enabled, host GPU's compute cap), then runs the qwen35 + kv +
   layering ctest targets, and with the split Qwen3.5-0.8B model: `state_roundtrip` (flat regression) and
-  `qwen35_paged` (paged == flat tokens, increment B). Last it starts `tqserve --kv-store paged --kv bf16` and
+  `state_roundtrip` (flat regression) and `qwen35_paged` once per KV format (TQLLM_KV loop: bf16, tq3,
+  tq3/tq2s, tq3k-tq2v, t4kv, t4k-turbo3v, q8/tcq2, tcq3/tcq2 — increments B + C). Last it starts
+  `tqserve --kv-store paged --kv bf16` and
   waits for the port: tqserve binds its listener only after the model loaded (bind at tqserve.cpp:725, after the
   load at :477), so a TCP connect — polled with bash `/dev/tcp`, the image has no curl/python3 — means the paged
   engine came up; on failure the script dumps the server log. The build dir persists at `~/kvunify/build`, so the

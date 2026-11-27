@@ -70,7 +70,8 @@ template <bool T4K, bool T4V, bool SEL = false>
 __global__ void __launch_bounds__(256, 2) attn_ctv_k(const __nv_bfloat16 * q, const void * kq_, const uint8_t * v3,
                                                      const __half * ksc, float * part, const int * dseq0, int nq,
                                                      int heads, int kvheads, float scale, int nsplit, int query_offset,
-                                                     const int32_t * sel = nullptr, int from = 0) {
+                                                     const int32_t * sel = nullptr, int from = 0, const int64_t * kpg = nullptr, const int64_t * vpg = nullptr,
+                                                     int64_t kv_page = 0) {
     using namespace ctv;
     constexpr int SEL_KEYS = 2048;  // 512 blocks of 4
     int sel_tail = 0, sel_end = 0;  // first dense position, keys in all
@@ -109,10 +110,15 @@ __global__ void __launch_bounds__(256, 2) attn_ctv_k(const __nv_bfloat16 * q, co
         if constexpr (T4K) {
             for (int i = t; i < TILE * (K4B / 4); i += blockDim.x) {
                 const int p = i / (K4B / 4), w = i % (K4B / 4);
-                if (p < n)
+                if (p < n) {
+                    const int pos = kpos(t0 + p);
+                    const uint8_t * kb = kpg ? reinterpret_cast<const uint8_t *>(kpg[pos / kv_page]) +
+                                         int64_t(pos % kv_page) * kvheads * K4B
+                                         : k4g + int64_t(pos) * kvheads * K4B;
                     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(
                                      uint32_t(__cvta_generic_to_shared(k8 + (buf * TILE + p) * K4B + w * 4))),
-                                 "l"(k4g + (int64_t(kpos(t0 + p)) * kvheads + kh) * K4B + w * 4));
+                                 "l"(kb + (kh * K4B + w * 4)));
+                }
             }
         } else {
             for (int i = t; i < TILE * (DIM / 16); i += blockDim.x) {
@@ -126,10 +132,15 @@ __global__ void __launch_bounds__(256, 2) attn_ctv_k(const __nv_bfloat16 * q, co
         const int n = min(TILE, end - t0);
         for (int i = t; i < TILE * (VB / 4); i += blockDim.x) {
             const int p = i / (VB / 4), w = i % (VB / 4);
-            if (p < n)
+            if (p < n) {
+                const int pos = kpos(t0 + p);
+                const uint8_t * vb = vpg ? reinterpret_cast<const uint8_t *>(vpg[pos / kv_page]) +
+                                     int64_t(pos % kv_page) * kvheads * VB
+                                     : v3 + int64_t(pos) * kvheads * VB;
                 asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(
                                  uint32_t(__cvta_generic_to_shared(v3s + (buf * TILE + p) * VB + w * 4))),
-                             "l"(v3 + (int64_t(kpos(t0 + p)) * kvheads + kh) * VB + w * 4));
+                             "l"(vb + (kh * VB + w * 4)));
+            }
         }
     };
     auto commit = [] { asm volatile("cp.async.commit_group;\n" ::); };

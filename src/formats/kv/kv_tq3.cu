@@ -299,7 +299,9 @@ __global__ void __launch_bounds__(NW * 32, NB == 1 ? 2 : 1) attn_tq3kv_k(const _
                                                            int heads, int kvheads, float scale, int nsplit,
                                                            const int * dep, int pstride, int zoff, const int * dstart,
                                                            int cstride, const float * kbias, int flat, int poff,
-                                                           const int32_t * sel = nullptr, int from = 0, int pf_keys = 0) {
+                                                           const int32_t * sel = nullptr, int from = 0, int pf_keys = 0,
+                                                           const int64_t * kpg = nullptr, const int64_t * vpg = nullptr,
+                                                           int64_t kv_page = 0) {
     constexpr int SEL_KEYS = 2048;  // 512 blocks of 4
     if constexpr (SEL) {
         const int z = blockIdx.y;
@@ -400,7 +402,12 @@ __global__ void __launch_bounds__(NW * 32, NB == 1 ? 2 : 1) attn_tq3kv_k(const _
             int p = t0 + lk;
             if (p < kend) {
                 if constexpr (SEL) p = sel[p / 4] * 4 + p % 4;
-                const uint8_t * rk = kc + (int64_t(p) * kvheads + kh) * KRB, * rv = vc + (int64_t(p) * kvheads + kh) * VRB;
+                const uint8_t * rk, * rv;
+                if (kpg)  // paged: the page of p, in-page row stride as in the flat layout
+                    rk = reinterpret_cast<const uint8_t *>(kpg[p / kv_page]) + (int64_t(p % kv_page) * kvheads + kh) * KRB,
+                    rv = reinterpret_cast<const uint8_t *>(vpg[p / kv_page]) + (int64_t(p % kv_page) * kvheads + kh) * VRB;
+                else
+                    rk = kc + (int64_t(p) * kvheads + kh) * KRB, rv = vc + (int64_t(p) * kvheads + kh) * VRB;
                 KC::load(rk, b, kw[i], kr[i]);
                 VC::load(rv, b, vw[i], vr[i]);
             } else {
@@ -1300,7 +1307,9 @@ template <class KC, class VC>
 __global__ void __launch_bounds__(256, 3) attn_blk_codec_k(const __nv_bfloat16 * q, const uint8_t * kc, const uint8_t * vc,
                                                         const float * part, const int * dseq0, const int * par, int heads,
                                                         int kvheads, float scale, int nsplit, int pstride,
-                                                        __nv_bfloat16 * y, bool inv = false) {
+                                                        __nv_bfloat16 * y, bool inv = false,
+                                                        const int64_t * kpg = nullptr, const int64_t * vpg = nullptr,
+                                                        int64_t kv_page = 0) {
     constexpr int DIM = 256, MAXK = TREE_MAX_DEPTH + 33, MAXS = 264;  // split count (<= 256) + the stand-in slot
     constexpr bool KT = std::is_same_v<KC, kvc::Tcq3>, VT = std::is_same_v<VC, kvc::Tcq2>;
     __shared__ float s_cbk[KT ? 128 : 1], s_cbv[VT ? 128 : 1];
@@ -1359,9 +1368,14 @@ __global__ void __launch_bounds__(256, 3) attn_blk_codec_k(const __nv_bfloat16 *
         if (u < nk * 8) {
             uint32_t kw[KC::NW];
             __half ks;
-            KC::load(kc + (int64_t(slot[i]) * kvheads + kh) * KC::RB, b, kw, ks);
+            const int p = slot[i];
+            const uint8_t * rk = kpg ? reinterpret_cast<const uint8_t *>(kpg[p / kv_page]) + (int64_t(p % kv_page) * kvheads + kh) * KC::RB
+                                 : kc + (int64_t(p) * kvheads + kh) * KC::RB;
+            KC::load(rk, b, kw, ks);
             KC::store_k(kw, ks, k8 + i * DIM + b * 32, ksf[i * 8 + b], s_cbk);
-            VC::load(vc + (int64_t(slot[i]) * kvheads + kh) * VC::RB, b, vw[j], vs[j]);
+            const uint8_t * rv = vpg ? reinterpret_cast<const uint8_t *>(vpg[p / kv_page]) + (int64_t(p % kv_page) * kvheads + kh) * VC::RB
+                                 : vc + (int64_t(p) * kvheads + kh) * VC::RB;
+            VC::load(rv, b, vw[j], vs[j]);
         }
     }
     __syncthreads();
@@ -1444,9 +1458,12 @@ template <class VC> static void inverse_v(__nv_bfloat16 * y, int nq, int h, cuda
 template <class KC, class VC>
 static void blk_merge(const __nv_bfloat16 * q, const uint8_t * kc, const uint8_t * vc, const float * part, const int * dseq0,
                       const int * par, int nq, int h, int kh, float scale, int nsplit, int pstride, __nv_bfloat16 * y,
-                      cudaStream_t s) {
+                      cudaStream_t s,
+                      const int64_t * kpg = nullptr, const int64_t * vpg = nullptr,
+                      int64_t kv_page = 0) {
     constexpr bool VT = std::is_same_v<VC, kvc::Tcq2>;
-    attn_blk_codec_k<KC, VC><<<dim3(h, nq), 256, 0, s>>>(q, kc, vc, part, dseq0, par, h, kh, scale, nsplit, pstride, y, !VT);
+    attn_blk_codec_k<KC, VC><<<dim3(h, nq), 256, 0, s>>>(q, kc, vc, part, dseq0, par, h, kh, scale, nsplit, pstride, y, !VT,
+    kpg, vpg, kv_page);
     if (VT) inverse_v<VC>(y, nq, h, s);
 }
 
@@ -1476,7 +1493,9 @@ template <int NW, class KC, class VC, int NB = 2>
 static void tq3_launch(const __nv_bfloat16 * q, const uint8_t * kc, const uint8_t * vc, __nv_bfloat16 * y,
                        float * part, const int * dseq0, int nq, int h, int kh, float scale, int nsplit, cudaStream_t s,
                        const int * dep = nullptr, int pstride = 0, int zoff = 0, const int * dstart = nullptr,
-                       int cstride = 0, const float * kbias = nullptr, int flat = 0, int poff = 0) {
+                       int cstride = 0, const float * kbias = nullptr, int flat = 0, int poff = 0,
+                       const int64_t * kpg = nullptr, const int64_t * vpg = nullptr,
+                       int64_t kv_page = 0) {
     static bool configured = false;
     if (!configured) {
         cudaFuncSetAttribute(attn_tq3kv_k<NW, KC, VC, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(tq3a::smem<NW, NB>()));
@@ -1484,7 +1503,8 @@ static void tq3_launch(const __nv_bfloat16 * q, const uint8_t * kc, const uint8_
     }
     const int blocks = ((h / kh) * nq + NW * 16 - 1) / (NW * 16);
     attn_tq3kv_k<NW, KC, VC, NB><<<dim3(kh, blocks, nsplit), NW * 32, tq3a::smem<NW, NB>(), s>>>(
-        q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, dep, pstride, zoff, dstart, cstride, kbias, flat, poff);
+        q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, dep, pstride, zoff, dstart, cstride, kbias, flat, poff,
+        nullptr, 0, 0, kpg, vpg, kv_page);
     if (pstride || cstride) return;
     if (nsplit > 1) attention_merge256(part, y, nsplit, h, nq, s);
     inverse_v<VC>(y, nq, h, s);
@@ -1516,7 +1536,9 @@ size_t kv_prefill_partial_floats(int nbuf, int heads, int kvheads) {
 }
 template <class KC, class VC>
 static void tq3_prefill(const __nv_bfloat16 * q, const uint8_t * kc, const uint8_t * vc, __nv_bfloat16 * y, float * part,
-                        size_t part_cap, const int * dseq0, int nq, int h, int kh, float scale, cudaStream_t s) {
+                        size_t part_cap, const int * dseq0, int nq, int h, int kh, float scale, cudaStream_t s,
+                        const int64_t * kpg = nullptr, const int64_t * vpg = nullptr,
+                        int64_t kv_page = 0) {
     static bool configured = false;
     if (!configured) {
         cudaFuncSetAttribute(attn_tq3kv_k<8, KC, VC, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(tq3a::smem<8, 2>()));
@@ -1525,7 +1547,8 @@ static void tq3_prefill(const __nv_bfloat16 * q, const uint8_t * kc, const uint8
     const size_t room = part_cap / (size_t(nq) * h * (tq3a::DIM + 2));  // splits the partials buffer holds
     const int ns = std::max(1, int(std::min<size_t>(pf_splits(nq, h, kh), room))), blocks = ((h / kh) * nq + 127) / 128;
     attn_tq3kv_k<8, KC, VC, 2><<<dim3(kh, blocks, ns), 256, tq3a::smem<8, 2>(), s>>>(
-        q, kc, vc, y, part, dseq0, nq, h, kh, scale, ns, nullptr, 0, 0, nullptr, 0, nullptr, 0, 0, nullptr, 0, PF_KEYS);
+        q, kc, vc, y, part, dseq0, nq, h, kh, scale, ns, nullptr, 0, 0, nullptr, 0, nullptr, 0, 0, nullptr, 0,
+        PF_KEYS, kpg, vpg, kv_page);
     if (ns > 1) pf_merge_k<<<dim3(h, nq), 256, 0, s>>>(part, y, ns, h, dseq0, PF_KEYS);
     inverse_v<VC>(y, nq, h, s);
 }
@@ -1565,7 +1588,7 @@ void kvc::Tcq2::inverse(__nv_bfloat16 * y, int64_t rows, cudaStream_t s) {
 // ns = (prev >> KB) | (out << 6) with a free initial state, backtrack, norm = original / reconstructed * alpha.
 template <int KB>
 __global__ void __launch_bounds__(64 << KB) cache_write_tcq(const __nv_bfloat16 * x0, int ts, uint32_t * c, const int * dpos0,
-                                                         int kvheads, int dim) {
+                                                         int kvheads, int dim, const int64_t * pg, int64_t kv_page) {
     constexpr int STATES = 64 << KB, NP = 1 << KB, NWARP = STATES / 32, WPG = (6 + 128 * KB + 31) / 32;
     const float * cbk = KB == 2 ? tcq::CB2V : tcq::CB3K;
     __shared__ float x[128], cost[STATES], cost_b[STATES], wmc[NWARP];
@@ -1696,7 +1719,10 @@ __global__ void __launch_bounds__(64 << KB) cache_write_tcq(const __nv_bfloat16 
             const __half nh = __float2half(norm);
             word |= uint32_t(*reinterpret_cast<const unsigned short *>(&nh)) << 16;
         }
-        c[(int64_t(*dpos0 + tkn) * kvheads + kh) * (2 * WPG) + WPG * grp + sid] = word;
+        const int pos = *dpos0 + tkn;
+        uint32_t * rec = pg ? reinterpret_cast<uint32_t *>(pg[pos / kv_page]) + (int64_t(pos % kv_page) * kvheads + kh) * (2 * WPG)
+                         : c + (int64_t(pos) * kvheads + kh) * (2 * WPG);
+        rec[WPG * grp + sid] = word;
     }
 }
 
@@ -1747,9 +1773,13 @@ template <class KC, class VC>
 static void attention_kc_vc(const __nv_bfloat16 * q, const void * kc, const void * vc, __nv_bfloat16 * y, float * part,
                             const int * dseq0, int nq, int h, int kh, float scale, int nsplit, cudaStream_t s,
                             const int * par, const int * dep, const KvCompactSeg * cs, const int32_t * qsa_sel, int qsa_from,
-                            bool qsa_mixed, size_t part_cap) {
+                            bool qsa_mixed, size_t part_cap,
+                            const int64_t * kpg = nullptr, const int64_t * vpg = nullptr,
+                            int64_t kv_page = 0) {
     const int * d0 = cs ? cs->start : nullptr;
     if (h % kh) throw std::invalid_argument("attention_kv_split: heads % kvheads");
+    if (kpg && (qsa_sel || cs))
+        throw std::invalid_argument("attention_kv_split: paged pages with QSA rows or a stand-in segment (flat-only)");
     const auto * k = static_cast<const uint8_t *>(kc);
     const auto * v = static_cast<const uint8_t *>(vc);
     if (qsa_sel) {  // QSA rows: their cache part over the selected keys; a block that crosses `from` runs the dense part first
@@ -1778,7 +1808,7 @@ static void attention_kc_vc(const __nv_bfloat16 * q, const void * kc, const void
             // q8 K: up to 32 rows (1-5 queries at 6 heads per KV head) and 65-96 rows (11-16 queries: one pass instead of
             // two) take the raw-record ring kernel (attn_vq_k); 33-48 rows (7-8 queries: the DFlash2 verify) the
             // role-split kernel (attn_v48_k); 49-64 rows stay on attn_tq3kv_k
-            if (h / kh <= 16) {
+            if (!kpg && h / kh <= 16) {
                 constexpr int S = std::is_same_v<VC, kvc::Q4> ? 3 : 2;  // ring depth that fits in 99 KB with the decoded V tile
                 const int qmax = 96 / (h / kh);
                 for (int z0 = 0; z0 < nq; z0 += qmax) {
@@ -1803,11 +1833,13 @@ static void attention_kc_vc(const __nv_bfloat16 * q, const void * kc, const void
             const auto * qz = q + int64_t(z0) * h * 256;
             float * pz = part + int64_t(z0) * h * ps * (256 + 2);
             const int * dz = dep ? dep + z0 : nullptr;
-            tq3_launch<4, KC, VC, 1>(qz, k, v, y, pz, dseq0, nz, h, kh, scale, nsplit, s, dz, ps, z0, d0);
+            tq3_launch<4, KC, VC, 1>(qz, k, v, y, pz, dseq0, nz, h, kh, scale, nsplit, s, dz, ps, z0, d0,
+                                     kpg, vpg, kv_page);
         }
         // the spare slot nsplit takes the stand-in segment; the block kernel then merges nsplit + 1 partials
         if (cs) compact_partial(q, *cs, part, nq, h, kh, scale, ps, nsplit, s);
-        blk_merge<KC, VC>(q, k, v, part, dseq0, par, nq, h, kh, scale, nsplit + (cs ? 1 : 0), ps, y, s);
+        blk_merge<KC, VC>(q, k, v, part, dseq0, par, nq, h, kh, scale, nsplit + (cs ? 1 : 0), ps, y, s,
+        kpg, vpg, kv_page);
         return;
     }
     if (cs) {  // cache partials + one stand-in partial (slot ns), merged, then the inverse rotation
@@ -1821,23 +1853,26 @@ static void attention_kc_vc(const __nv_bfloat16 * q, const void * kc, const void
         return;
     }
     if ((h / kh) * nq <= 64) {
-        tq3_launch<4, KC, VC, 1>(q, k, v, y, part, dseq0, nq, h, kh, scale, nsplit, s);
+        tq3_launch<4, KC, VC, 1>(q, k, v, y, part, dseq0, nq, h, kh, scale, nsplit, s, nullptr, 0, 0, nullptr, 0,
+                                 nullptr, 0, 0, kpg, vpg, kv_page);
     }
-    else tq3_prefill<KC, VC>(q, k, v, y, part, part_cap, dseq0, nq, h, kh, scale, s);
+    else tq3_prefill<KC, VC>(q, k, v, y, part, part_cap, dseq0, nq, h, kh, scale, s, kpg, vpg, kv_page);
 }
 
 void attention_kv_split(KvCodec kcodec, KvCodec vcodec, const __nv_bfloat16 * q, const void * kc, const void * vc,
                         __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int h, int kh, float scale, int nsplit,
                         cudaStream_t s, const int * par, const int * dep, const KvCompactSeg * cs, const int32_t * qsa_sel,
-                        int qsa_from, bool qsa_mixed, size_t part_cap) {
+                        int qsa_from, bool qsa_mixed, size_t part_cap,
+                        const int64_t * kpg = nullptr, const int64_t * vpg = nullptr,
+                        int64_t kv_page = 0) {
     auto with_v = [&](auto kt) {
         using KC = decltype(kt);
         switch (vcodec) {
-            case KvCodec::Tq3: attention_kc_vc<KC, kvc::Tq3>(q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, s, par, dep, cs, qsa_sel, qsa_from, qsa_mixed, part_cap); return;
-            case KvCodec::Tq2s: attention_kc_vc<KC, kvc::Tq2s>(q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, s, par, dep, cs, qsa_sel, qsa_from, qsa_mixed, part_cap); return;
-            case KvCodec::Q8: attention_kc_vc<KC, kvc::Q8>(q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, s, par, dep, cs, qsa_sel, qsa_from, qsa_mixed, part_cap); return;
-            case KvCodec::Q4: attention_kc_vc<KC, kvc::Q4>(q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, s, par, dep, cs, qsa_sel, qsa_from, qsa_mixed, part_cap); return;
-            case KvCodec::Tcq2: attention_kc_vc<KC, kvc::Tcq2>(q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, s, par, dep, cs, qsa_sel, qsa_from, qsa_mixed, part_cap); return;
+            case KvCodec::Tq3: attention_kc_vc<KC, kvc::Tq3>(q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, s, par, dep, cs, qsa_sel, qsa_from, qsa_mixed, part_cap, kpg, vpg, kv_page); return;
+            case KvCodec::Tq2s: attention_kc_vc<KC, kvc::Tq2s>(q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, s, par, dep, cs, qsa_sel, qsa_from, qsa_mixed, part_cap, kpg, vpg, kv_page); return;
+            case KvCodec::Q8: attention_kc_vc<KC, kvc::Q8>(q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, s, par, dep, cs, qsa_sel, qsa_from, qsa_mixed, part_cap, kpg, vpg, kv_page); return;
+            case KvCodec::Q4: attention_kc_vc<KC, kvc::Q4>(q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, s, par, dep, cs, qsa_sel, qsa_from, qsa_mixed, part_cap, kpg, vpg, kv_page); return;
+            case KvCodec::Tcq2: attention_kc_vc<KC, kvc::Tcq2>(q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, s, par, dep, cs, qsa_sel, qsa_from, qsa_mixed, part_cap, kpg, vpg, kv_page); return;
             case KvCodec::Tcq3: break;  // K only
         }
         throw std::invalid_argument("attention_kv_split: unsupported V codec");
@@ -1864,7 +1899,7 @@ void attention_tq3k_tq2v(const __nv_bfloat16 * q, const Tq3KV256 * kc, const Tq2
 
 // TQ3_0 writer: one warp per (token, kv head, 32-value block).
 __global__ void cache_write_multi_tq3_k(const __nv_bfloat16 * x0, int ts, tqllm_cuda::Tq3KV256 * c, const int * dpos0,
-                                        int kvheads, int dim) {
+                                        int kvheads, int dim, const int64_t * pg, int64_t kv_page) {
     const int lane = threadIdx.x, blk = blockIdx.x % (dim / 32), kh = blockIdx.x / (dim / 32), tkn = blockIdx.y;
     const float in = __bfloat162float(x0[int64_t(tkn) * ts + kh * dim + blk * 32 + lane]);
     float ss = in * in;
@@ -1882,7 +1917,10 @@ __global__ void cache_write_multi_tq3_k(const __nv_bfloat16 * x0, int ts, tqllm_
     uint32_t idx = 0;
 #pragma unroll
     for (int b = 0; b < 7; ++b) idx = r > tq3a::BOUND[b] ? b + 1 : idx;
-    tqllm_cuda::Tq3KV256 * rec = c + int64_t(*dpos0 + tkn) * kvheads + kh;
+    const int pos = *dpos0 + tkn;
+    tqllm_cuda::Tq3KV256 * rec = pg ? reinterpret_cast<tqllm_cuda::Tq3KV256 *>(pg[pos / kv_page]) +
+                                 int64_t(pos % kv_page) * kvheads + kh
+                                 : c + int64_t(pos) * kvheads + kh;
     const int bit = 3 * lane;
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
@@ -1895,14 +1933,15 @@ __global__ void cache_write_multi_tq3_k(const __nv_bfloat16 * x0, int ts, tqllm_
 }
 
 void cache_write_multi_tq3kv(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Tq3KV256 * kc,
-                             Tq3KV256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t s) {
+                             Tq3KV256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t s,
+                             const int64_t * kpg, const int64_t * vpg, int64_t kv_page) {
     if (dim != 256) throw std::invalid_argument("cache_write_multi_tq3kv: head_dim must be 256");
-    cache_write_multi_tq3_k<<<dim3(kvheads * (dim / 32), n), 32, 0, s>>>(k0, ts, kc, dpos0, kvheads, dim);
-    cache_write_multi_tq3_k<<<dim3(kvheads * (dim / 32), n), 32, 0, s>>>(v0, ts, vc, dpos0, kvheads, dim);
+    cache_write_multi_tq3_k<<<dim3(kvheads * (dim / 32), n), 32, 0, s>>>(k0, ts, kc, dpos0, kvheads, dim, kpg, kv_page);
+    cache_write_multi_tq3_k<<<dim3(kvheads * (dim / 32), n), 32, 0, s>>>(v0, ts, vc, dpos0, kvheads, dim, vpg, kv_page);
 }
 
 __global__ void cache_write_multi_tq2v_v(const __nv_bfloat16 * x0, int ts, Tq2V256 * c, const int * dpos0,
-                                         int kvheads, int dim) {
+                                         int kvheads, int dim, const int64_t * pg, int64_t kv_page) {
     const int lane = threadIdx.x, blk = blockIdx.x % (dim / 32), kh = blockIdx.x / (dim / 32), tkn = blockIdx.y;
     const float in = __bfloat162float(x0[int64_t(tkn) * ts + kh * dim + blk * 32 + lane]);
     float ss = in * in;
@@ -1918,7 +1957,9 @@ __global__ void cache_write_multi_tq2v_v(const __nv_bfloat16 * x0, int ts, Tq2V2
     }
     const float r = v * 0.17677669529663687f;
     const uint32_t code = r < -0.9816f ? 0u : r < 0.f ? 1u : r < 0.9816f ? 2u : 3u;
-    Tq2V256 * rec = c + int64_t(*dpos0 + tkn) * kvheads + kh;
+    const int pos = *dpos0 + tkn;
+    Tq2V256 * rec = pg ? reinterpret_cast<Tq2V256 *>(pg[pos / kv_page]) + int64_t(pos % kv_page) * kvheads + kh
+                    : c + int64_t(pos) * kvheads + kh;
     const int word = lane / 16, shift = (lane % 16) * 2;
     const unsigned mask = lane < 16 ? 0x0000ffffu : 0xffff0000u;
     const uint32_t packed = __reduce_or_sync(mask, code << shift);
@@ -1929,7 +1970,8 @@ __global__ void cache_write_multi_tq2v_v(const __nv_bfloat16 * x0, int ts, Tq2V2
 // Rotated q8 / q4 writer: one warp per (token, kv head, 32-value block), TQ3_0 rotation, then absmax int8 or q4_0-style
 // signed-max 4-bit (value (q - 8) * d).
 template <bool Q4>
-__global__ void cache_write_multi_qn(const __nv_bfloat16 * x0, int ts, uint8_t * c, const int * dpos0, int kvheads, int dim) {
+__global__ void cache_write_multi_qn(const __nv_bfloat16 * x0, int ts, uint8_t * c, const int * dpos0, int kvheads,
+                                    int dim, const int64_t * pg, int64_t kv_page) {
     const int lane = threadIdx.x, blk = blockIdx.x % (dim / 32), kh = blockIdx.x / (dim / 32), tkn = blockIdx.y;
     float v = __bfloat162float(x0[int64_t(tkn) * ts + kh * dim + blk * 32 + lane]) * tq3a::SIGNS[lane];
     for (int m = 1; m < 32; m <<= 1) {
@@ -1943,7 +1985,9 @@ __global__ void cache_write_multi_qn(const __nv_bfloat16 * x0, int ts, uint8_t *
         if (a2 > amax) amax = a2, mx = m2;
     }
     constexpr int RB = Q4 ? sizeof(Q4KV256) : sizeof(Q8KV256);
-    uint8_t * rec = c + (int64_t(*dpos0 + tkn) * kvheads + kh) * RB;
+    const int pos = *dpos0 + tkn;
+    uint8_t * rec = pg ? reinterpret_cast<uint8_t *>(pg[pos / kv_page]) + (int64_t(pos % kv_page) * kvheads + kh) * RB
+                    : c + (int64_t(pos) * kvheads + kh) * RB;
     const __half dh = __float2half_rn(Q4 ? mx / -8.f : amax / 127.f);
     const float d = __half2float(dh), id = d != 0.f ? 1.f / d : 0.f;
     if constexpr (Q4) {
@@ -1957,25 +2001,26 @@ __global__ void cache_write_multi_qn(const __nv_bfloat16 * x0, int ts, uint8_t *
 }
 
 void cache_write_kv_side(KvCodec codec, const __nv_bfloat16 * x0, int ts, int n, void * c, const int * dpos0, int kvheads,
-                         int dim, cudaStream_t s) {
+                         int dim, cudaStream_t s, const int64_t * pg, int64_t kv_page) {
     if (dim != 256) throw std::invalid_argument("cache_write_kv_side: head_dim must be 256");
     const dim3 grid(kvheads * (dim / 32), n);
     switch (codec) {
-        case KvCodec::Tq3: cache_write_multi_tq3_k<<<grid, 32, 0, s>>>(x0, ts, static_cast<Tq3KV256 *>(c), dpos0, kvheads, dim); return;
-        case KvCodec::Tq2s: cache_write_multi_tq2v_v<<<grid, 32, 0, s>>>(x0, ts, static_cast<Tq2V256 *>(c), dpos0, kvheads, dim); return;
-        case KvCodec::Q8: cache_write_multi_qn<false><<<grid, 32, 0, s>>>(x0, ts, static_cast<uint8_t *>(c), dpos0, kvheads, dim); return;
-        case KvCodec::Q4: cache_write_multi_qn<true><<<grid, 32, 0, s>>>(x0, ts, static_cast<uint8_t *>(c), dpos0, kvheads, dim); return;
-        case KvCodec::Tcq2: cache_write_tcq<2><<<dim3(kvheads * 2, n), 256, 0, s>>>(x0, ts, static_cast<uint32_t *>(c), dpos0, kvheads, dim); return;
-        case KvCodec::Tcq3: cache_write_tcq<3><<<dim3(kvheads * 2, n), 512, 0, s>>>(x0, ts, static_cast<uint32_t *>(c), dpos0, kvheads, dim); return;
+        case KvCodec::Tq3: cache_write_multi_tq3_k<<<grid, 32, 0, s>>>(x0, ts, static_cast<Tq3KV256 *>(c), dpos0, kvheads, dim, pg, kv_page); return;
+        case KvCodec::Tq2s: cache_write_multi_tq2v_v<<<grid, 32, 0, s>>>(x0, ts, static_cast<Tq2V256 *>(c), dpos0, kvheads, dim, pg, kv_page); return;
+        case KvCodec::Q8: cache_write_multi_qn<false><<<grid, 32, 0, s>>>(x0, ts, static_cast<uint8_t *>(c), dpos0, kvheads, dim, pg, kv_page); return;
+        case KvCodec::Q4: cache_write_multi_qn<true><<<grid, 32, 0, s>>>(x0, ts, static_cast<uint8_t *>(c), dpos0, kvheads, dim, pg, kv_page); return;
+        case KvCodec::Tcq2: cache_write_tcq<2><<<dim3(kvheads * 2, n), 256, 0, s>>>(x0, ts, static_cast<uint32_t *>(c), dpos0, kvheads, dim, pg, kv_page); return;
+        case KvCodec::Tcq3: cache_write_tcq<3><<<dim3(kvheads * 2, n), 512, 0, s>>>(x0, ts, static_cast<uint32_t *>(c), dpos0, kvheads, dim, pg, kv_page); return;
     }
     throw std::invalid_argument("cache_write_kv_side: unsupported codec");
 }
 
 void cache_write_multi_tq3k_tq2v(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Tq3KV256 * kc,
-                                 Tq2V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t s) {
+                                 Tq2V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t s,
+                                 const int64_t * kpg, const int64_t * vpg, int64_t kv_page) {
     if (dim != 256) throw std::invalid_argument("cache_write_multi_tq3k_tq2v: head_dim must be 256");
-    cache_write_multi_tq3_k<<<dim3(kvheads * (dim / 32), n), 32, 0, s>>>(k0, ts, kc, dpos0, kvheads, dim);
-    cache_write_multi_tq2v_v<<<dim3(kvheads * (dim / 32), n), 32, 0, s>>>(v0, ts, vc, dpos0, kvheads, dim);
+    cache_write_multi_tq3_k<<<dim3(kvheads * (dim / 32), n), 32, 0, s>>>(k0, ts, kc, dpos0, kvheads, dim, kpg, kv_page);
+    cache_write_multi_tq2v_v<<<dim3(kvheads * (dim / 32), n), 32, 0, s>>>(v0, ts, vc, dpos0, kvheads, dim, vpg, kv_page);
 }
 
 }  // namespace tqllm_cuda

@@ -319,16 +319,19 @@ void attention_mq256_q8(const __nv_bfloat16 * q, const int8_t * kc, const int8_t
 template <bool T4K, bool T4V = false>
 static void ctv_launch(const __nv_bfloat16 * q, const void * kc, const void * vc, const __half * ksc,
                        __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int h, int kh, float scale, int nsplit,
-                       cudaStream_t s, int query_offset) {
+                       cudaStream_t s, int query_offset, const int64_t * kpg = nullptr, const int64_t * vpg = nullptr,
+                       int64_t kv_page = 0) {
     if (h % kh || (h / kh) * nq > ctv::MAXR)
         throw std::invalid_argument("CTV attention: nq * group must be <= 48");
+    if (kpg && kv_page <= 0) throw std::invalid_argument("CTV attention: a paged cache needs the page size");
     static bool configured = false;
     if (!configured) {
         cudaFuncSetAttribute(attn_ctv_k<T4K, T4V>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(ctv::smem(T4K, T4V)));
         configured = true;
     }
     attn_ctv_k<T4K, T4V><<<dim3(kh, nsplit), 256, ctv::smem(T4K, T4V), s>>>(q, kc, static_cast<const uint8_t *>(vc), ksc, part,
-                                                                  dseq0, nq, h, kh, scale, nsplit, query_offset);
+                                                                  dseq0, nq, h, kh, scale, nsplit, query_offset, nullptr, 0,
+                                                                  kpg, vpg, kv_page);
     attn_gen_merge_k<256><<<dim3(h, nq), 256, 0, s>>>(part, y, nsplit, h);
     turbo3_inverse_multi_k<<<nq * h * (256 / 128), 128, 0, s>>>(y, h, 256);  // V was accumulated in the rotated basis
 }
@@ -341,26 +344,27 @@ void attention_mq256_q8_turbo3v(const __nv_bfloat16 * q, const int8_t * kc, cons
 
 void attention_mq256_t4k_turbo3v(const __nv_bfloat16 * q, const Turbo4K256 * kc, const Turbo3V256 * vc,
                                  __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int h, int kh, float scale,
-                                 int nsplit, cudaStream_t s, int query_offset) {
-    ctv_launch<true>(q, kc, vc, nullptr, y, part, dseq0, nq, h, kh, scale, nsplit, s, query_offset);
+                                 int nsplit, cudaStream_t s, int query_offset, const int64_t * kpg, const int64_t * vpg, int64_t kv_page) {
+    ctv_launch<true>(q, kc, vc, nullptr, y, part, dseq0, nq, h, kh, scale, nsplit, s, query_offset, kpg, vpg, kv_page);
 }
 
 void attention_mq256_t4kv(const __nv_bfloat16 * q, const Turbo4K256 * kc, const Turbo4K256 * vc, __nv_bfloat16 * y,
                           float * part, const int * dseq0, int nq, int h, int kh, float scale, int nsplit, cudaStream_t s,
-                          int query_offset) {
-    ctv_launch<true, true>(q, kc, vc, nullptr, y, part, dseq0, nq, h, kh, scale, nsplit, s, query_offset);
+                          int query_offset, const int64_t * kpg, const int64_t * vpg, int64_t kv_page) {
+    ctv_launch<true, true>(q, kc, vc, nullptr, y, part, dseq0, nq, h, kh, scale, nsplit, s, query_offset, kpg, vpg, kv_page);
 }
 
 void attention_mq256_t4kv_prefill(const __nv_bfloat16 * q, const Turbo4K256 * kc, const Turbo4K256 * vc,
                                   __nv_bfloat16 * y, float * /*part*/, const int * dseq0, int nq, int h, int kh, float scale,
-                                  int /*nsplit*/, cudaStream_t s) {
+                                  int /*nsplit*/, cudaStream_t s, const int64_t * kpg, const int64_t * vpg, int64_t kv_page) {
     static bool configured = false;
     if (!configured) {
         cudaFuncSetAttribute(attn_t4kv_prefill_k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(fap::smem()));
         configured = true;
     }
+    if (kpg && kv_page <= 0) throw std::invalid_argument("attention_mq256_t4kv_prefill: a paged cache needs the page size");
     const int blocks = ((h / kh) * nq + fap::ROWS - 1) / fap::ROWS;
     attn_t4kv_prefill_k<<<dim3(kh, blocks), fap::NW * 32, fap::smem(), s>>>(
-        q, reinterpret_cast<const uint8_t *>(kc), reinterpret_cast<const uint8_t *>(vc), y, dseq0, nq, h, kh, scale);
+        q, reinterpret_cast<const uint8_t *>(kc), reinterpret_cast<const uint8_t *>(vc), y, dseq0, nq, h, kh, scale, kpg, vpg, kv_page);
     turbo3_inverse_multi_k<<<nq * h * (256 / 128), 128, 0, s>>>(y, h, 256);
 }

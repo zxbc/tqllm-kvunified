@@ -63,7 +63,7 @@ struct KvT4kTurbo3V final : KvFormat {
         auto * k4 = static_cast<Turbo4K256 *>(a.kc);
         auto * v3 = static_cast<Turbo3V256 *>(a.vc);
         tqllm_cuda::cache_write_multi_t4k_turbo3v(a.k0, a.k0 + a.kvheads * a.head_dim, a.ts, a.n, k4, v3, a.dpos, a.kvheads,
-                                                  a.head_dim, a.stream);
+                                                  a.head_dim, a.stream, a.kc_pages, a.vc_pages, a.kv_page);
         if (a.qsa_sel && a.n <= a.nver) {
             tqllm_cuda::attention_ctv_qsa(1, a.q, k4, v3, nullptr, a.o, a.part, a.dpos + 1, a.n, a.heads, a.kvheads, a.scale, a.split,
                                           a.stream, a.qsa_sel, a.qsa_from, a.qsa_mixed);
@@ -72,7 +72,7 @@ struct KvT4kTurbo3V final : KvFormat {
         for (int off = 0, c = ctv_chunk(a.heads, a.kvheads); off < a.n; off += c) {
             const size_t qoff = size_t(off) * a.heads * a.head_dim;
             tqllm_cuda::attention_mq256_t4k_turbo3v(a.q + qoff, k4, v3, a.o + qoff, a.part, a.dpos + 1, std::min(c, a.n - off),
-                                                    a.heads, a.kvheads, a.scale, a.split, a.stream, off);
+                                                    a.heads, a.kvheads, a.scale, a.split, a.stream, off, a.kc_pages, a.vc_pages, a.kv_page);
         }
     }
 };
@@ -93,11 +93,11 @@ struct KvT4kv final : KvFormat {
     void write_and_attend(const KvStep & a) const override {
         auto * k4 = static_cast<Turbo4K256 *>(a.kc), * v4 = static_cast<Turbo4K256 *>(a.vc);
         tqllm_cuda::cache_write_multi_t4kv(a.k0, a.k0 + a.kvheads * a.head_dim, a.ts, a.n, k4, v4, a.dpos, a.kvheads,
-                                           a.head_dim, a.stream);
+                                           a.head_dim, a.stream, a.kc_pages, a.vc_pages, a.kv_page);
         if (a.n > a.nver) {  // prefill chunk: FA-style kernel, all queries in one launch
             const int ns = std::max(1, a.split * a.kvheads / (a.kvheads * ((a.n + 7) / 8)));
             tqllm_cuda::attention_mq256_t4kv_prefill(a.q, k4, v4, a.o, a.part, a.dpos + 1, a.n, a.heads, a.kvheads, a.scale,
-                                                     ns, a.stream);
+                                                     ns, a.stream, a.kc_pages, a.vc_pages, a.kv_page);
             return;
         }
         if (a.qsa_sel) {
@@ -108,7 +108,7 @@ struct KvT4kv final : KvFormat {
         for (int off = 0, c = ctv_chunk(a.heads, a.kvheads); off < a.n; off += c) {
             const size_t qoff = size_t(off) * a.heads * a.head_dim;
             tqllm_cuda::attention_mq256_t4kv(a.q + qoff, k4, v4, a.o + qoff, a.part, a.dpos + 1, std::min(c, a.n - off),
-                                             a.heads, a.kvheads, a.scale, a.split, a.stream, off);
+                                             a.heads, a.kvheads, a.scale, a.split, a.stream, off, a.kc_pages, a.vc_pages, a.kv_page);
         }
     }
 };
