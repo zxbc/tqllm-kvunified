@@ -52,6 +52,7 @@ void KvPool::stage_alloc() {
     }
     dev_.pages = 1;
     dev_.free.assign(1, 0);
+    dev_.count.assign(1, 0);
     auto granule = [&](const char * what) {
         void * p = mem_.phys_alloc(gr);
         if (!p) throw std::runtime_error(std::string("out of memory (") + what + ")");
@@ -226,6 +227,7 @@ void KvPool::alloc(Arena & a, KvTier t, int64_t pages) {
             }
         }
     for (int64_t i = pages - 1; i >= 0; --i) a.free.push_back(int32_t(i));  // lowest id first
+    a.count.assign(size_t(pages), 0);
 }
 
 void KvPool::release(Arena & a, KvTier t) {
@@ -238,14 +240,33 @@ void KvPool::release(Arena & a, KvTier t) {
 }
 
 int32_t KvPool::take(KvTier t) {
-    auto & f = arena(t).free;
+    auto & a = arena(t);
+    auto & f = a.free;
     if (f.empty()) return -1;
     const int32_t p = f.back();
     f.pop_back();
+    if (a.count[size_t(p)] != 0) throw std::runtime_error("KV pool: taking an owned page");
+    a.count[size_t(p)] = 1;
     return p;
 }
 
-void KvPool::give(KvTier t, int32_t page) { arena(t).free.push_back(page); }
+void KvPool::give(KvTier t, int32_t page) {
+    auto & c = arena(t).count[size_t(page)];
+    if (!c) throw std::runtime_error("KV pool: giving an unowned page");
+    if (--c == 0) arena(t).free.push_back(page);  // the last release returns the page to the pool
+}
+
+int32_t KvPool::ref(KvTier t, int32_t page) const {
+    const auto & a = arena(t);
+    if (page < 0 || size_t(page) >= a.count.size()) return 0;
+    return int32_t(a.count[size_t(page)]);
+}
+
+void KvPool::alias(KvTier t, int32_t page) {
+    auto & c = arena(t).count[size_t(page)];
+    if (!c) throw std::runtime_error("KV pool: aliasing an unowned page");
+    ++c;
+}
 int64_t KvPool::pages(KvTier t) const { return arena(t).pages; }
 int64_t KvPool::free_pages(KvTier t) const { return int64_t(arena(t).free.size()); }
 size_t KvPool::page_bytes() const { return size_t(g_.layers) * size_t(g_.page) * (g_.key_row + g_.value_row); }
@@ -259,6 +280,7 @@ void * KvPool::page_ptr(KvTier t, int layer, bool key, int32_t page) const {
 }
 
 void KvPool::move(KvTier from, int32_t pf, KvTier to, int32_t pt) {
+    if (ref(to, pt) > 1) throw std::runtime_error("KV pool: writing into a shared page");  // count > 1 pages are immutable
     for (int l = 0; l < g_.layers; ++l)
         for (bool key : {true, false}) {
             const size_t row = key ? g_.key_row : g_.value_row;
@@ -267,17 +289,31 @@ void KvPool::move(KvTier from, int32_t pf, KvTier to, int32_t pt) {
         }
 }
 
+void KvPool::move_part(KvTier from, int32_t pf, KvTier to, int32_t pt, int64_t rows) {
+    if (ref(to, pt) > 1) throw std::runtime_error("KV pool: writing into a shared page");
+    for (int l = 0; l < g_.layers; ++l)
+        for (bool key : {true, false}) {
+            const size_t row = key ? g_.key_row : g_.value_row;
+            if (!row) continue;
+            mem_.copy(page_ptr(to, l, key, pt), page_ptr(from, l, key, pf), size_t(rows) * row);
+        }
+}
+
 // ---- store ----
 
 KvStore::KvStore(KvPool & pool, int64_t context) : pool_(pool), context_(context) {}
 KvStore::~KvStore() { truncate(0); }
 
-int64_t KvStore::reserved() const { return std::min(context_, pages() * page()); }
+int64_t KvStore::reserved() const {
+    const int64_t backing = std::min(context_, pages() * page());
+    return mark_ < 0 ? backing : std::min(mark_, backing);
+}
 
 bool KvStore::reserve(int64_t end) {
     if (end > context_) return false;
-    while (reserved() < end)
+    while (std::min(context_, pages() * page()) < end)  // pages, not reserved(): a forked store's mark lags its pages
         if (!push_page()) return false;
+    mark_ = std::max(mark_, end);
     return true;
 }
 
@@ -299,9 +335,9 @@ int32_t KvStore::take_device() {
 }
 
 int64_t KvStore::evict_candidate(int64_t keep) const {
-    // oldest unpinned device page; the newest page is never moved (the step being verified writes into it)
+    // oldest unpinned private device page; the newest page is never moved (the step being verified writes into it)
     for (int64_t lp = pinned_pages_; lp + 1 < pages(); ++lp)
-        if (lp != keep && tier_[size_t(lp)] == KvTier::device) return lp;
+        if (lp != keep && tier_[size_t(lp)] == KvTier::device && pool_.ref(KvTier::device, id_[size_t(lp)]) == 1) return lp;
     return -1;
 }
 
@@ -314,10 +350,12 @@ void KvStore::truncate(int64_t end) {
         dev_table_.pop_back();
     }
     pinned_pages_ = std::min(pinned_pages_, pages());
+    if (mark_ >= 0) mark_ = std::min(mark_, std::max<int64_t>(0, end));
 }
 
 bool KvStore::offload(int64_t lp) {
-    if (lp < pinned_pages_ || lp >= pages() || tier_[size_t(lp)] != KvTier::device) return false;
+    if (prot_ || lp < pinned_pages_ || lp >= pages() || tier_[size_t(lp)] != KvTier::device) return false;
+    if (pool_.ref(KvTier::device, id_[size_t(lp)]) > 1) return false;  // shared with a branch: it would lose the row (CoW later)
     const int32_t h = pool_.take(KvTier::host);
     if (h < 0) return false;
     pool_.move(KvTier::device, id_[size_t(lp)], KvTier::host, h);
@@ -348,6 +386,37 @@ void KvStore::pin(int64_t positions) {
     pinned_pages_ = (positions + page() - 1) / page();
     for (int64_t lp = 0; lp < std::min(pinned_pages_, pages()); ++lp)
         if (tier_[size_t(lp)] == KvTier::host) restore(lp);
+}
+
+void KvStore::protect(bool on) { prot_ = on; }
+
+bool KvStore::fork_from(KvStore & parent, int64_t pos) {
+    if (!tier_.empty()) throw std::invalid_argument("KV store: fork_from needs a fresh store");
+    if (&parent.pool_ != &pool_) throw std::invalid_argument("KV store: forking across pools is not supported");
+    if (page() >= context_) throw std::invalid_argument("KV store: a flat store cannot share pages");
+    if (pos < 0 || pos > parent.reserved()) throw std::invalid_argument("KV store: fork position outside the parent's data");
+    const int64_t pg = page();
+    const int64_t full = pos / pg, off = pos % pg;
+    if (off && pool_.free_pages(KvTier::device) == 0) return false;  // the partial page is wanted and none is free; stay empty
+    for (int64_t lp = 0; lp < full; ++lp) {  // whole pages: the parent's pages, one more owner each
+        const KvTier tier = parent.tier_[size_t(lp)];
+        const int32_t id = parent.id_[size_t(lp)];
+        pool_.alias(tier, id);
+        tier_.push_back(tier);
+        id_.push_back(id);
+        dev_table_.push_back(tier == KvTier::device ? id : -1);
+    }
+    if (off) {  // the page holding pos: a private copy of its first off rows, so the branch can continue at pos
+        const int32_t id = pool_.take(KvTier::device);
+        if (id < 0) return false;  // defensive: the free-page check above can go stale under concurrent use
+        pool_.move_part(parent.tier_[size_t(full)], parent.id_[size_t(full)], KvTier::device, id, off);
+        tier_.push_back(KvTier::device);
+        id_.push_back(id);
+        dev_table_.push_back(id);
+    }
+    mark_ = pos;
+    pinned_pages_ = std::min(parent.pinned_pages_, pages());
+    return true;
 }
 
 void * KvStore::row(int layer, bool key, int64_t pos) const {

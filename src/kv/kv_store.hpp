@@ -70,14 +70,17 @@ public:
     KvPool & operator=(const KvPool &) = delete;
 
     const KvGeometry & geometry() const { return g_; }
-    int32_t take(KvTier t);  // -1 when the tier has no free page
-    void give(KvTier t, int32_t page);
+    int32_t take(KvTier t);  // -1 when the tier has no free page; the page taken is unowned
+    void give(KvTier t, int32_t page);  // one store releases the page; only the last release returns it to the pool
+    int32_t ref(KvTier t, int32_t page) const;  // stores holding the page (0: free)
+    void alias(KvTier t, int32_t page);  // one more store adopts the page; a page with ref > 1 is shared and immutable
     int64_t pages(KvTier t) const;
     int64_t free_pages(KvTier t) const;
     size_t bytes(KvTier t) const;  // bytes held in that memory (device pages with a host tail count their tail as host)
     size_t page_bytes() const;     // one page: all layers, K and V
     void * page_ptr(KvTier t, int layer, bool key, int32_t page) const;
-    void move(KvTier from, int32_t pf, KvTier to, int32_t pt);  // copies one page, all layers and sides
+    void move(KvTier from, int32_t pf, KvTier to, int32_t pt);  // copies one page, all layers and sides; a shared destination is a bug
+    void move_part(KvTier from, int32_t pf, KvTier to, int32_t pt, int64_t rows);  // the first rows positions, all layers and sides
 
     // staged mode (geometry.staged)
     bool staged() const { return st_.on; }
@@ -92,6 +95,7 @@ private:
         std::vector<void *> base;    // [layer * 2 + side]
         std::vector<size_t> stride;  // bytes from one page to the next, per layer and side
         std::vector<int32_t> free;
+        std::vector<uint16_t> count;  // stores holding each page (0: free); a page with count > 1 is immutable
         int64_t pages = 0;
         bool split = false;          // device pages with a host tail (one reserved range per layer and side)
         size_t dev_bytes = 0, host_bytes = 0;
@@ -129,13 +133,20 @@ public:
     // or end is past the context.
     virtual bool reserve(int64_t end);
     void truncate(int64_t end);  // returns pages that start at or past end (speculative rollback keeps the rest)
-    virtual bool offload(int64_t lpage);  // device -> host; false when pinned, not on the device or no host page
+    virtual bool offload(int64_t lpage);  // device -> host; false when pinned, shared, protected, not on the device or no host page
     virtual bool restore(int64_t lpage);  // host -> device; false when no device page can be freed
     void pin(int64_t positions);          // pages holding [0, positions) never leave the device
+    void protect(bool on);                // a protected store offloads nothing (an active conversation)
+    bool is_protected() const { return prot_; }
+    // Fork this fresh store from the parent at a kept position: logical pages [0, pos / page) are the parent's pool
+    // pages (aliased, their refcounts go up), the partial page holding pos is a fresh private device page holding the
+    // copied prefix [page start, pos), and [pos, ...) is the branch's own to write. false (store left empty): no free
+    // device page for the partial page, and one is needed. A flat store (one page spans the context) throws.
+    bool fork_from(KvStore & parent, int64_t pos);
 
     int64_t context() const { return context_; }
     int64_t page() const { return pool_.geometry().page; }
-    int64_t reserved() const;  // positions backed by pages (any tier)
+    int64_t reserved() const;  // positions backed by pages (any tier); after fork_from: the fork point until reserve advances
     int64_t pages() const { return int64_t(tier_.size()); }
     KvTier tier(int64_t lpage) const { return tier_[size_t(lpage)]; }
     const std::vector<int32_t> & device_table() const { return dev_table_; }  // -1: not on the device (for kernels)
@@ -150,6 +161,8 @@ protected:
     int64_t context_;
     int64_t pinned_pages_ = 0;
     bool evicts_ = false;           // tiered: take_device may offload
+    bool prot_ = false;             // protected (active): offload refuses while set
+    int64_t mark_ = -1;             // last valid position (a forked store starts at its fork point, behind its pages)
     std::vector<KvTier> tier_;      // per logical page
     std::vector<int32_t> id_;       // page id in that tier
     std::vector<int32_t> dev_table_;

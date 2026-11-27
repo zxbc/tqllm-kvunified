@@ -1,13 +1,15 @@
-# KV-unified port — progress (Phase 1: paged KV in the qwen35 attention)
+# KV-unified port — progress (Phase 0: refcounted pages + `fork_from`; Phase 1: paged KV in the qwen35 attention)
 
-Work log for the branch-sharing KV cache port, Phase 1 (paged KV reads in the qwen35 attention).
+Work log for the branch-sharing KV cache port: Phase 0 (refcounted pool pages + `fork_from` in
+`src/kv`) and Phase 1 (paged KV reads in the qwen35 attention).
 Companion to the design doc in `archive/` (do not reference its file name from build/source files;
 `test_archive_not_referenced` fails on such references).
 
-Status: 2026-11-27 — **Phase 1 COMPLETE.** All four increments VERIFIED on the host. Round-trip 10:
-build PASS, no-model ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS for **all nine formats**
-(bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2, q8k-turbo3v), paged tqserve
-starts. Every registered KV format now runs paged, byte-identical to flat. Follow-ups (outside Phase 1):
+Status: 2026-11-27 — **Phase 0 COMPLETE** (refcounted pages + `fork_from` in `src/kv`; verified
+in the sandbox, full CI-equivalent CPU ctest green) and **Phase 1 COMPLETE.** All four increments
+VERIFIED on the host. Round-trip 10: build PASS, no-model ctest 11/11, `state_roundtrip` PASS,
+`qwen35_paged` PASS for **all nine formats** (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v,
+q8/tcq2, tcq3/tcq2, q8k-turbo3v), paged tqserve starts. Every registered KV format now runs paged, byte-identical to flat. Follow-ups (outside Phase 1):
 exercise the paged decode path `attn_split_k` on a TQ3_4S / BF16-weights model (e.g. the 27B-TQ on the
 host — the 0.8B test model routes through verify+commit, so `attn_split_k` is compile-checked only), and
 state export/import on paged (it skips layers with null `p`).
@@ -264,6 +266,46 @@ increment D). `qwen35_paged` uses the dumps around both engines and reports the 
 the hook in `dflash_begin` is inert without the env var. Positions past the last written token are
 unwritten on both sides and may differ harmlessly (the test compares 48 generated tokens as the
 assertion, the bytes as diagnosis).
+
+## Phase 0 — refcounted pages + `fork_from` (done 2026-11-27, verified in the sandbox)
+
+The model-agnostic pool work of the design doc — fully CPU-testable, so no host round-trip was needed.
+
+- `KvPool` (per tier arena): a `count` vector parallel to the free list (0 = free). `take` asserts the page
+  is unowned and marks it held once; `give` decrements and returns the page to the pool only at 0;
+  `ref` / `alias` expose the count (aliasing a free page, or giving an unowned one, throws).
+  `move` / `move_part` copy a whole page or its first `rows` positions across tiers and refuse a shared
+  destination (count > 1 is immutable; a shared source is fine — reads are safe). Bookkeeping only: no
+  kernel or layout change, the flat path untouched.
+- `KvStore::fork_from(parent, pos)` on a fresh store of the same pool: logical pages `[0, pos / page)` are
+  the parent's pool pages (aliased, counts up, `tier_` / `id_` / `dev_table_` copied), the partial page
+  holding `pos` is a fresh private device page with `move_part` of its first `pos % page` rows (works from
+  a host-tier parent page), `mark_ = pos`, `pinned_pages_` inherited clamped. Throws on a non-fresh store,
+  a cross-pool parent, a flat store (`page() >= context_`), or a position past the parent's data; returns
+  false (store untouched) when the partial page would need a device page and none is free.
+- `mark_` / `reserved()`: `reserved()` is the last valid position — for a forked store that is the fork
+  point until `reserve` advances it (`reserve` loops on the pages-backed range, not `reserved()`, then
+  raises the mark; `truncate` clamps it). Nothing outside `src/kv` reads `reserved()`, so the semantics
+  change is contained.
+- Eviction around sharing: `evict_candidate` skips pages with `ref > 1`; `offload` refuses shared pages and
+  a protected store (new `protect(bool)` / `is_protected()`, for Phase 3's active-conversation rule). A
+  branch restoring a shared host page copies it and unrefs — the parent keeps its own reference.
+- `tests/kv_store_share.cpp` (ctest `kv_store_share`, beside `kv_store`, CPU, byte-budget `FakeMemory`):
+  pool refcount accounting (alias / give / free, refused writes into a shared page); fork page identity
+  (a shared row is the same device address; a partial-page row is a copy at its own address); the parent
+  byte-identical after a fork; branch writes staying out of the parent's pages; boundary / zero /
+  pool-full forks; mark / reserve / truncate semantics; forks through offloaded host pages (a shared host
+  page restored independently by branch and parent); destructor order both ways; rollback unref; eviction
+  skipping shared pages; protected offload refusal; the throw guards.
+- Also fixed here: `TQLLM_KV_DUMP` (the Phase 1 debug dump) was read in the qwen35 engine but never
+  registered in `config/flags.yaml` — the full CPU ctest's `flags_registry` caught it; the flag is now
+  registered (kind debug) and `flags_gen.hpp` / `docs/FLAGS.md` regenerated.
+- Sandbox toolchain note: the sandbox has no system glibc headers — build with the bundled toolchain
+  (`/home/openchamber/toolchain`, gcc-14 in `usr/bin`) via
+  `-DCMAKE_C_COMPILER=.../usr/bin/gcc-14 -DCMAKE_CXX_COMPILER=.../usr/bin/g++-14` plus
+  `-DCMAKE_C_FLAGS/-CXX_FLAGS "-idirafter <toolchain>/usr/include -idirafter <toolchain>/usr/include/x86_64-linux-gnu"`
+  and `-DCMAKE_EXE_LINKER_FLAGS "-L<toolchain>/usr/lib/x86_64-linux-gnu -Wl,-rpath-link,..."` (`-isystem`
+  does not work: `#include_next` in the C++ headers skips directories before the C++ stdlib ones).
 
 ## Host loop
 
