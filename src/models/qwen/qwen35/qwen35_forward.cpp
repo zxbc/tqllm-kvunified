@@ -1131,7 +1131,7 @@ void Qwen35Engine::attn_mixer(const Layer & L, bf16 * kc, bf16 * vc, int n, int 
                       kc_of(g.slot)[size_t(li)].as<bf16>(), vc_of(g.slot)[size_t(li)].as<bf16>(), g.n,
                       v_pos.as<int>() + 2 * i, g.tree ? d_tpar.as<int>() + g.col0 : chain2 ? d_chain.as<int>() : nullptr,
                       g.tree ? d_tdep.as<int>() + g.col0 : chain2 ? d_cdep.as<int>() : nullptr,
-                      fuse ? XH + size_t(g.col0) * nh * hd : nullptr, part_of(i), v_rpos.as<int>() + 2 * i,
+                      fuse ? XH + size_t(g.col0) * nh * hd : nullptr, part_of(i), v_rpos.as<int>() + 2 * i, nullptr,
                       kc_of(g.slot)[size_t(li)].pages, vc_of(g.slot)[size_t(li)].pages);
         });
     }

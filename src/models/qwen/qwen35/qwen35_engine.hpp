@@ -373,6 +373,7 @@ private:
     Buf d_cmp_i, d_stage_off, cmp_scratch, cmp_split;  // d_cmp_i: [start position, stand-in rows]; d_stage_off: [K, V] bytes
     cusolverDnHandle_t solver{};
     std::vector<KvRef> key_cache, value_cache;
+    Buf kv_pages;  // paged store: device pointer per logical page of each own (layer, K / V); empty when flat
     // QSA (qwen35_qsa.cuh): sparse attention of verify rows past `from` keys when the file carries indexers. One slot,
     // BF16 KV, two-part verify attention; anything else stays dense (qsa_setup logs why).
     struct QsaLayer {
