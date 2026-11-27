@@ -1833,13 +1833,12 @@ static void attention_kc_vc(const __nv_bfloat16 * q, const void * kc, const void
             const auto * qz = q + int64_t(z0) * h * 256;
             float * pz = part + int64_t(z0) * h * ps * (256 + 2);
             const int * dz = dep ? dep + z0 : nullptr;
-            tq3_launch<4, KC, VC, 1>(qz, k, v, y, pz, dseq0, nz, h, kh, scale, nsplit, s, dz, ps, z0, d0,
+            tq3_launch<4, KC, VC, 1>(qz, k, v, y, pz, dseq0, nz, h, kh, scale, nsplit, s, dz, ps, z0, d0, 0, nullptr, 0, 0,
                                      kpg, vpg, kv_page);
         }
         // the spare slot nsplit takes the stand-in segment; the block kernel then merges nsplit + 1 partials
         if (cs) compact_partial(q, *cs, part, nq, h, kh, scale, ps, nsplit, s);
-        blk_merge<KC, VC>(q, k, v, part, dseq0, par, nq, h, kh, scale, nsplit + (cs ? 1 : 0), ps, y, s,
-        kpg, vpg, kv_page);
+        blk_merge<KC, VC>(q, k, v, part, dseq0, par, nq, h, kh, scale, nsplit + (cs ? 1 : 0), ps, y, s, kpg, vpg, kv_page);
         return;
     }
     if (cs) {  // cache partials + one stand-in partial (slot ns), merged, then the inverse rotation
