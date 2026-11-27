@@ -56,6 +56,10 @@ int main() {
     const char * tokp = std::getenv("TQLLM_TEST_TOKENIZER");
     const char * kvfmt = std::getenv("TQLLM_KV");
     const std::string kv = kvfmt ? kvfmt : "bf16";
+    // The two runs must start from bit-identical hidden states, or the test compares paged-vs-flat through a wedge:
+    // the prefill GEMM path is picked by live timing (calibrate_prefill) and the prefill chunk by free memory, and
+    // the flat and the paged engine free slightly different amounts. Pin both to deterministic values.
+    if (!std::getenv("TQLLM_DEBUG")) setenv("TQLLM_DEBUG", "prefill_path:old", 1);
     try {
         tqllm::Tokenizer tok;
         tok.load(tokp ? tokp : model);
@@ -73,14 +77,14 @@ int main() {
         const std::string dpg = (std::filesystem::temp_directory_path() / (tag + "paged.bin")).string();
         setenv("TQLLM_KV_DUMP", dfl.c_str(), 1);  // every prefill dumps the whole K/V cache
         {  // flat reference (the two runs must share the KV format)
-            tqllm::EngineOptions of; of.kv_store = "flat"; of.kv = kv; of.kv_host = 0;
+            tqllm::EngineOptions of; of.kv_store = "flat"; of.kv = kv; of.kv_host = 0; of.ubatch = 1024;
             tqllm::Model mf(model, tokp ? tokp : model, 1024, 1, of);
             ref = run(mf, p1, count);
         }
         if (ref.empty()) { std::cout << "qwen35_paged: FAIL: the flat run produced no tokens\n"; return 1; }
         setenv("TQLLM_KV_DUMP", dpg.c_str(), 1);
         {  // paged: the same prompt must give the same tokens
-            tqllm::EngineOptions o; o.kv_store = "paged"; o.kv = kv; o.kv_host = 0;
+            tqllm::EngineOptions o; o.kv_store = "paged"; o.kv = kv; o.kv_host = 0; o.ubatch = 1024;
             tqllm::Model m(model, tokp ? tokp : model, 1024, 1, o);
             got = run(m, p1, count);
         }

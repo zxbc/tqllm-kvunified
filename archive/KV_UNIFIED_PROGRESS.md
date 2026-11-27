@@ -6,14 +6,18 @@ Companion to the design doc in `archive/` (do not reference its file name from b
 
 Status: 2026-11-27 — increments A (plumbing) and B (BF16 paged kernels + writers + guards + `qwen35_paged`
 test) VERIFIED on the host: build PASS, no-model ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS
-(paged == flat tokens), paged tqserve starts. Increment C (self-contained compressed formats) implemented;
-host round-trip 7 (after two compile-fix commits for increment C): build PASS, ctest 11/11,
-`state_roundtrip` PASS, `qwen35_paged` PASS for bf16 and tq3 (symmetric 112 B rows), FAIL for tq3/tq2s
-(112 B K / 80 B V rows) — first token difference at position 25, a small perturbation, not a wholesale
-stride error. Debug instrumentation staged for the next round: a `TQLLM_KV_DUMP` hook that dumps the whole
-K/V cache after the prefill (both stores, byte-identical layout) plus a byte-diff in the test, and the host
-loop now runs all formats (t4kv first among the rest: symmetric Turbo4/Turbo4, the discriminator for
-asymmetric-row bugs) and collects every failure instead of stopping.
+(paged == flat tokens), paged tqserve starts. Increment C (self-contained compressed formats): round-trip 8
+with the KV byte dump — 7 of 8 formats PASS (bf16, tq3, t4kv, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2;
+note tq3k-tq2v is the same 112 B K / 80 B V row split as the failing pair, so asymmetric rows are not the
+bug); tq3/tq2s FAILS (token 25), and the dump shows the very first byte (layer-0 K, position 0 — written
+before any attention reads) differs by 2/65535 in an fp16 scale: not a misplaced record, but a small input
+perturbation. Root cause of the perturbation: `calibrate_prefill` picks the prefill GEMM path by live
+timing, and the paged pool frees ~20 MB less, so the flat run takes "native up to 1496 columns" while the
+paged run takes 714 — different GEMM paths, different bf16-level roundings, different hidden states from the
+first MoE block on. The test now pins both confounders (`TQLLM_DEBUG=prefill_path:old` for the deterministic
+path rule, `ubatch = 1024` for the chunk size, which was also free-memory-driven); the next round decides
+whether tq3/tq2s is a genuine paged bug (diff confined to one side / layers) or clean (zero diff, tokens
+identical).
 
 ## Scope (design doc, Phase 1)
 
@@ -165,7 +169,7 @@ increment B; every flat call site (QSA branches, host wrappers, tests) untouched
 |---|---|---|
 | A | plumbing above; flat untouched | host: build + flat ctest (round-trip 3: ctest 11/11, `state_roundtrip` PASS). The first `qwen35_paged` run segfaulted in the page-table fill (host stores into device memory) — fixed in `ccb9f7e` |
 | B | the kernels, writers and guards above; `qwen35_paged` test | host (round-trip 4): build PASS, ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS (paged == flat tokens, 3.29 s), paged tqserve starts |
-| C | self-contained compressed formats (t4k / t4kv / tq3 / tq2 / q8 / q4 / tcq2 / tcq3): reader + writer paged addressing (detail below) | round-trip 7: build PASS (after two compile-fix commits), ctest 11/11, bf16 PASS, tq3 PASS, **tq3/tq2s FAIL** (token 25: flat 1942, paged 198); the loop then stopped, so the remaining formats are untested |
+| C | self-contained compressed formats (t4k / t4kv / tq3 / tq2 / q8 / q4 / tcq2 / tcq3): reader + writer paged addressing (detail below) | round-trip 8: build PASS, ctest 11/11, 7 of 8 formats PASS (bf16, tq3, t4kv, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2); **tq3/tq2s FAIL** (token 25: flat 1942, paged 198) with the KV byte diff starting at offset 0 by a 2/65535 fp16-scale delta — traced to the timing-based prefill GEMM path differing between the two engines (free-memory wedge), not (yet) to the paged path; pinned in the test, re-running |
 | D | `q8k-turbo3v`: interleaved paged row (data + scales), writer and reader together | host: `qwen35_paged` with `TQLLM_KV=q8k-turbo3v` |
 
 Out of Phase 1 scope, deliberately: QSA / TqCache-compact / staged (flat-only with the existing warnings),
@@ -180,7 +184,11 @@ exit 77 without the model). Two engines over the same > 256-token prompt (60-not
 `opt.kv_store = "flat"` vs `"paged"`, `opt.kv = "bf16"` (pinned: paged reads BF16 only in Phase 1, and the
 comparison must share the format), `opt.kv_host = 0`, context 1024 (= 4 pages of 256), 48 greedy tokens
 via `select_slot(0)` + the `spec_begin` / `spec_advance` / `spec_finish` loop. The token lists must be
-identical. The KV format is `TQLLM_KV` (default bf16); the two engines share it. The host script runs it
+identical. The KV format is `TQLLM_KV` (default bf16); the two engines share it. Determinism pins (round 8,
+after the free-memory wedge was found): `TQLLM_DEBUG=prefill_path:old` (set by the test unless the user
+already set it) so the prefill GEMM path comes from the deterministic rule instead of the live-timed
+`calibrate_prefill`, and `ubatch = 1024` so the prefill chunk does not depend on free memory. The host
+script runs it
 for each format increment C supports (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2 —
 t4kv before the asymmetric formats as the discriminator, the loop collects every failure instead of
 stopping); increment D adds q8k-turbo3v.
