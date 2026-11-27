@@ -38,6 +38,7 @@ struct Buf {
 
 struct KvRef {  // a view of one layer's KV rows in the KV store's pool (src/kv/kv_store.hpp); the store owns the memory
     void * p = nullptr;
+    const int64_t * pages = nullptr;  // paged store: device pointer per logical page (null: the flat layout)
     template <class T> T * as() const { return static_cast<T *>(p); }
 };
 

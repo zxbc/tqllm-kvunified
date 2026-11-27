@@ -34,6 +34,8 @@ struct KvStep {  // one attention layer, n new tokens (verify: n <= nver; prefil
     int qsa_from = 0;
     bool qsa_mixed = false;
     size_t part_floats = 0;  // capacity of part (0: unknown; a prefill chunk then keeps its prefix in one key range)
+    const int64_t * kc_pages = nullptr, * vc_pages = nullptr;  // paged store: device pointer per logical page (null: flat)
+    int64_t kv_page = 0;  // positions per page (the pool geometry's page)
 };
 
 // One layer of sparse attention: each query attends to its `width` selected positions (valid[i] == 0: padding).

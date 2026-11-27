@@ -427,11 +427,13 @@ void Qwen35Engine::qsa_setup() {
 void Qwen35Engine::alloc_seq_state() {
     const size_t lk = size_t(cfg.lin_kheads) * cfg.lin_dk, lv = size_t(cfg.lin_vheads) * cfg.lin_dv;
     const KvStorePolicy * kvs = kv_store_policy(opt.kv_store);
+    const bool paged = std::string(kvs->name()) != "flat";
+    int attn_layers = 0;  // --split layer: only this rank's attention layers get pool pages
+    for (uint32_t l = lr_.lo; l < lr_.hi; ++l) attn_layers += cfg.full[l] ? 1 : 0;
     if (!kv_pool) {  // first slot: one pool for every slot
-        if (std::string(kvs->name()) != "flat")
-            throw std::runtime_error(std::string("--kv-store ") + kvs->name() + ": the attention kernels read flat KV only so far");
-        int attn_layers = 0;  // --split layer: only this rank's attention layers get pool pages
-        for (uint32_t l = lr_.lo; l < lr_.hi; ++l) attn_layers += cfg.full[l] ? 1 : 0;
+        if (paged)
+            throw std::runtime_error(std::string("--kv-store ") + kvs->name() +
+                                     ": paged KV is not wired to the qwen35 attention kernels yet");
         kv_mem = make_cuda_kv_memory(stream);
         const int64_t host = std::min<int64_t>(std::max(0L, opt.kv_host), context_);
         // staged: the newest positions stay in a device window (>= 2048: a prefill chunk plus a verify block always
@@ -440,7 +442,8 @@ void Qwen35Engine::alloc_seq_state() {
         const bool staged = host && opt.kv_stage && nslots == 1 && kvf->compressed();
         KvGeometry g{attn_layers, size_t(kv_row_bytes(true)), size_t(kv_row_bytes(false)), kvs->page(context_),
                      host ? std::max<int64_t>(int64_t(context_) - host, staged ? 2048 : 0) : -1, staged};
-        kv_pool = std::make_unique<KvPool>(*kv_mem, g, nslots, 0);
+        const int64_t npl = (context_ + kvs->page(context_) - 1) / kvs->page(context_);  // logical pages per slot (flat: 1)
+        kv_pool = std::make_unique<KvPool>(*kv_mem, g, int64_t(nslots) * npl, 0);
         kv_staged = staged && kv_pool->bytes(KvTier::host) > 0;
         if (kv_staged) {
             d_stage_bytes = Buf(2 * sizeof(int64_t));
@@ -503,12 +506,30 @@ void Qwen35Engine::alloc_seq_state() {
     }
     kv_seq = kvs->make(*kv_pool, context_);
     if (!kv_seq->reserve(context_)) throw std::runtime_error("out of memory");
+    const int64_t npl = (context_ + kv_seq->page() - 1) / kv_seq->page();  // logical pages this slot takes
+    if (paged) {  // device page pointer per logical page, per own (layer, K / V); the store keeps every page (no
+                  // truncate / offload) and with --kv-host 0 none leaves the device, so the table outlives the load
+        kv_pages = Buf(size_t(attn_layers) * 2 * npl * sizeof(int64_t));
+    }
+    const int32_t * dtab = paged ? kv_seq->device_table().data() : nullptr;
     // indexed by every attention / recurrent layer; another rank's layers (--split layer) get empty entries
     for (uint32_t l = 0, a = 0; l < cfg.layers; ++l) {
         const bool own = lr_.owns(l);
         if (cfg.full[l]) {
-            key_cache.push_back({own ? kv_seq->base(int(a), true) : nullptr});
-            value_cache.push_back({own ? kv_seq->base(int(a), false) : nullptr});
+            KvRef kr{own ? kv_seq->base(int(a), true) : nullptr};
+            KvRef vr{own ? kv_seq->base(int(a), false) : nullptr};
+            if (own && paged) {
+                int64_t * t = kv_pages.as<int64_t>() + size_t(a) * 2 * npl;
+                for (int64_t lp = 0; lp < npl; ++lp) {
+                    const int32_t id = dtab[lp];
+                    if (id < 0) throw std::runtime_error("paged KV: a page is not device-resident");
+                    t[lp] = (int64_t)kv_pool->page_ptr(KvTier::device, int(a), true, id);
+                    t[npl + lp] = (int64_t)kv_pool->page_ptr(KvTier::device, int(a), false, id);
+                }
+                kr.pages = t, vr.pages = t + npl;
+            }
+            key_cache.push_back(kr);
+            value_cache.push_back(vr);
             a += own ? 1 : 0;
         } else {
             for (int sl = 0; sl < NSLOT; ++sl) conv_state.emplace_back(own ? size_t(cfg.conv_k - 1) * (2 * lk + lv) * 2 : 0);

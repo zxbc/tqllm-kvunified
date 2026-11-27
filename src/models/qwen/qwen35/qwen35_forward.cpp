@@ -521,6 +521,7 @@ void Qwen35Engine::swap_seq(SeqState & s) {
     std::swap(kv_seq, s.kv_seq);
     std::swap(key_cache, s.key_cache);
     std::swap(value_cache, s.value_cache);
+    std::swap(kv_pages, s.kv_pages);
     std::swap(conv_state, s.conv_state);
     std::swap(rec_state, s.rec_state);
     std::swap(dfl_kc, s.dfl_kc);
@@ -1104,7 +1105,8 @@ void Qwen35Engine::kv_prefetch(uint32_t a) {  // attention layer a's old positio
     ck(cudaEventRecord(kv_ready[a & 1], kv_side));
 }
 
-void Qwen35Engine::attn_mixer(const Layer & L, bf16 * kc, bf16 * vc, int n, int max_seq, int li) {
+void Qwen35Engine::attn_mixer(const Layer & L, bf16 * kc, bf16 * vc, int n, int max_seq, int li,
+                              const int64_t * kc_pages, const int64_t * vc_pages) {
     const int nh = int(cfg.heads), hd = int(cfg.head_dim);
     auto *T = v_in.as<bf16>(), *O = v_o.as<bf16>(), *M = v_m.as<bf16>();
     auto * XH = v_xh.as<__half>();
@@ -1117,7 +1119,7 @@ void Qwen35Engine::attn_mixer(const Layer & L, bf16 * kc, bf16 * vc, int n, int 
     (void) max_seq;  // grid is context-independent: fixed split count, K/V tiles shared by all n queries
     if (li < 0) {
         attn_core(L, T, rows, Q, O, kc, vc, n, v_pos.as<int>(), vpar, vdep, fuse ? XH : nullptr, nullptr,  // v_pos: [0], [1] = + 1
-                  v_rpos.as<int>(), mm_chunk ? mm_tab.as<int>() : nullptr);
+                  v_rpos.as<int>(), mm_chunk ? mm_tab.as<int>() : nullptr, kc_pages, vc_pages);
     } else {
         for_segs([&](size_t i) {
             const auto & g = segs[i];
@@ -1125,7 +1127,8 @@ void Qwen35Engine::attn_mixer(const Layer & L, bf16 * kc, bf16 * vc, int n, int 
                       kc_of(g.slot)[size_t(li)].as<bf16>(), vc_of(g.slot)[size_t(li)].as<bf16>(), g.n,
                       v_pos.as<int>() + 2 * i, g.tree ? d_tpar.as<int>() + g.col0 : chain2 ? d_chain.as<int>() : nullptr,
                       g.tree ? d_tdep.as<int>() + g.col0 : chain2 ? d_cdep.as<int>() : nullptr,
-                      fuse ? XH + size_t(g.col0) * nh * hd : nullptr, part_of(i), v_rpos.as<int>() + 2 * i);
+                      fuse ? XH + size_t(g.col0) * nh * hd : nullptr, part_of(i), v_rpos.as<int>() + 2 * i,
+                      kc_of(g.slot)[size_t(li)].pages, vc_of(g.slot)[size_t(li)].pages);
         });
     }
     if (!fuse) rot_h(O, XH, nh * hd, n);

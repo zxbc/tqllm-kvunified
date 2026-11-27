@@ -69,7 +69,9 @@ void Qwen35Engine::verify_body(int n, int max_seq) {
                 if (segs.empty()) qsa_index(L, attn_i, n, v_pos.as<int>(), vdep);
                 else qsa_index(L, attn_i, segs[0].n, v_pos.as<int>(), segs[0].tree ? d_tdep.as<int>() : d_cdep.as<int>());
             }
-            if (segs.empty()) attn_mixer(L, key_cache[attn_i].as<bf16>(), value_cache[attn_i].as<bf16>(), n, max_seq);
+            if (segs.empty())
+                attn_mixer(L, key_cache[attn_i].as<bf16>(), value_cache[attn_i].as<bf16>(), n, max_seq, -1,
+                           key_cache[attn_i].pages, value_cache[attn_i].pages);
             else attn_mixer(L, nullptr, nullptr, n, max_seq, int(attn_i));
             if (qsa.cur && qsa.mass_left > 0) qsa_mass_report(attn_i);
             qsa.cur = nullptr;

@@ -672,6 +672,7 @@ private:
     struct SeqState {
         std::unique_ptr<KvStore> kv_seq;
         std::vector<KvRef> key_cache, value_cache;
+        Buf kv_pages;  // paged store: device pointer per logical page of each own (layer, K / V); empty when flat
         std::vector<Buf> conv_state, rec_state, dfl_kc, dfl_vc;
         cudaGraphExec_t dfl_graph = nullptr;
         int cur = 0;
@@ -1021,7 +1022,8 @@ public:
     // ---- shared multi-token layer pieces (verify and MTP) ----
     // Full-attention token mixer on n tokens: XH holds the normalised, rotated input; result (pre-residual) -> M.
     // `li` >= 0 (batched verify): attention layer index; each segment then uses its own slot's cache instead of kc / vc.
-    void attn_mixer(const Layer & L, bf16 * kc, bf16 * vc, int n, int max_seq, int li = -1);
+    void attn_mixer(const Layer & L, bf16 * kc, bf16 * vc, int n, int max_seq, int li = -1,
+                    const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr);
 
     // Batched verify: fn(i) for every segment, segment 0 on the main stream and the others on their own branches
     // (graph-captured fork / join; `stream` points at the branch while fn runs). Segments touch disjoint slot state,
@@ -1079,7 +1081,8 @@ public:
     // rpos: RoPE positions when they differ from the cache positions dpos (after an image); mpos: per-token M-RoPE table
     void attn_core(const Layer & L, bf16 * T, int rows, bf16 * Q, bf16 * O, bf16 * kc, bf16 * vc, int n,
                    const int * dpos, const int * par = nullptr, const int * dep = nullptr, __half * xh = nullptr,
-                   float * part = nullptr, const int * rpos = nullptr, const int * mpos = nullptr) {
+                   float * part = nullptr, const int * rpos = nullptr, const int * mpos = nullptr,
+                   const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr) {
         const int nh = int(cfg.heads), kvh = int(cfg.kvheads), hd = int(cfg.head_dim);
         const int * rp = rpos ? rpos : dpos;
         const int3 sec = {cfg.msec[0], cfg.msec[1], cfg.msec[2]};
@@ -1098,6 +1101,8 @@ public:
         if (cmp) tqllm_cuda::q_ring_write(Q, n, nh * hd, dpos, kRing, q_ring[size_t(cmp_layer)].as<bf16>(), stream);
         KvStep step{K0, rows, n, kc, vc, dpos, nh, kvh, hd, NVER, mq_split, int64_t(context_), Q, O, part,
                     1.f / std::sqrt(float(hd)), stream, par, dep, cmp ? &cmp_seg[size_t(cmp_layer)] : nullptr};
+        step.kc_pages = kc_pages, step.vc_pages = vc_pages;  // paged store (null: flat); kv_page: positions per page
+        if (kc_pages || vc_pages) step.kv_page = kv_pool->geometry().page;
         if (part == v_part.as<float>() && segs.size() <= 1) step.part_floats = part_floats;  // concurrent segments share v_part
         if (qsa.cur && (par || kvf->qsa_one_part())) step.qsa_sel = qsa.cur, step.qsa_from = qsa.from, step.qsa_mixed = qsa.mode == 2;
         kvf->write_and_attend(step);
