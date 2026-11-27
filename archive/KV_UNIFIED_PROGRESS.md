@@ -4,12 +4,13 @@ Work log for the branch-sharing KV cache port, Phase 1 (paged KV reads in the qw
 Companion to the design doc in `archive/` (do not reference its file name from build/source files;
 `test_archive_not_referenced` fails on such references).
 
-Status: 2026-11-27 — increments A, B and C VERIFIED on the host; increment D (the last format) implemented,
-pending round-trip 10. Round-trip 9 (after the test-determinism pins of round 8, see "The free-memory wedge"):
-build PASS, no-model ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS for **all eight formats**
-(bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2), paged tqserve starts. The paged
-store reads and writes every self-contained KV format byte-identically to the flat store. If D passes with
-`q8k-turbo3v`, Phase 1 is complete: every registered KV format runs paged.
+Status: 2026-11-27 — **Phase 1 COMPLETE.** All four increments VERIFIED on the host. Round-trip 10:
+build PASS, no-model ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS for **all nine formats**
+(bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2, q8k-turbo3v), paged tqserve
+starts. Every registered KV format now runs paged, byte-identical to flat. Follow-ups (outside Phase 1):
+exercise the paged decode path `attn_split_k` on a TQ3_4S / BF16-weights model (e.g. the 27B-TQ on the
+host — the 0.8B test model routes through verify+commit, so `attn_split_k` is compile-checked only), and
+state export/import on paged (it skips layers with null `p`).
 
 ## Scope (design doc, Phase 1)
 
@@ -185,7 +186,7 @@ is why `cache_write_multi_qn` was not reusable). Paged, the K side becomes one s
 | A | plumbing above; flat untouched | host: build + flat ctest (round-trip 3: ctest 11/11, `state_roundtrip` PASS). The first `qwen35_paged` run segfaulted in the page-table fill (host stores into device memory) — fixed in `ccb9f7e` |
 | B | the kernels, writers and guards above; `qwen35_paged` test | host (round-trip 4): build PASS, ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS (paged == flat tokens, 3.29 s), paged tqserve starts |
 | C | self-contained compressed formats (t4k / t4kv / tq3 / tq2 / q8 / q4 / tcq2 / tcq3): reader + writer paged addressing (detail below) | VERIFIED (round-trip 9): `qwen35_paged` PASS for all eight formats (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2) once the free-memory wedge was pinned (below) |
-| D | `q8k-turbo3v`: self-contained paged K record (data + scales interleaved), writer and reader together, canonical dump order | implemented; pending round-trip 10 (`qwen35_paged` with `TQLLM_KV=q8k-turbo3v`) |
+| D | `q8k-turbo3v`: self-contained paged K record (data + scales interleaved), writer and reader together, canonical dump order | VERIFIED (round-trip 10): `qwen35_paged` PASS with `TQLLM_KV=q8k-turbo3v` (3.08 s) — the ninth and last format; **Phase 1 complete** |
 
 Out of Phase 1 scope, deliberately: QSA / TqCache-compact / staged (flat-only with the existing warnings),
 state export/import on paged (skips layers with null `p` — document or fix later), `tiered` offload
@@ -196,8 +197,8 @@ state export/import on paged (skips layers with null `p` — document or fix lat
 `tests/qwen35_paged.cpp` (written; registered in `CMakeLists.txt` beside the qwen35 tests, `SKIP_RETURN_CODE
 77`, no existing ctest name touched): model-level test like `state_roundtrip` (`TQLLM_TEST_MODEL`, skip with
 exit 77 without the model). Two engines over the same > 256-token prompt (60-note pattern):
-`opt.kv_store = "flat"` vs `"paged"`, `opt.kv = "bf16"` (pinned: paged reads BF16 only in Phase 1, and the
-comparison must share the format), `opt.kv_host = 0`, context 1024 (= 4 pages of 256), 48 greedy tokens
+`opt.kv_store = "flat"` vs `"paged"`, `opt.kv` = the shared KV format (paged reads every format in
+Phase 1; the comparison must share it), `opt.kv_host = 0`, context 1024 (= 4 pages of 256), 48 greedy tokens
 via `select_slot(0)` + the `spec_begin` / `spec_advance` / `spec_finish` loop. The token lists must be
 identical. The KV format is `TQLLM_KV` (default bf16); the two engines share it. Determinism pins (round 8,
 after the free-memory wedge was found): `TQLLM_DEBUG=prefill_path:old` (set by the test unless the user
