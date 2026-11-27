@@ -4,20 +4,12 @@ Work log for the branch-sharing KV cache port, Phase 1 (paged KV reads in the qw
 Companion to the design doc in `archive/` (do not reference its file name from build/source files;
 `test_archive_not_referenced` fails on such references).
 
-Status: 2026-11-27 — increments A (plumbing) and B (BF16 paged kernels + writers + guards + `qwen35_paged`
-test) VERIFIED on the host: build PASS, no-model ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS
-(paged == flat tokens), paged tqserve starts. Increment C (self-contained compressed formats): round-trip 8
-with the KV byte dump — 7 of 8 formats PASS (bf16, tq3, t4kv, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2;
-note tq3k-tq2v is the same 112 B K / 80 B V row split as the failing pair, so asymmetric rows are not the
-bug); tq3/tq2s FAILS (token 25), and the dump shows the very first byte (layer-0 K, position 0 — written
-before any attention reads) differs by 2/65535 in an fp16 scale: not a misplaced record, but a small input
-perturbation. Root cause of the perturbation: `calibrate_prefill` picks the prefill GEMM path by live
-timing, and the paged pool frees ~20 MB less, so the flat run takes "native up to 1496 columns" while the
-paged run takes 714 — different GEMM paths, different bf16-level roundings, different hidden states from the
-first MoE block on. The test now pins both confounders (`TQLLM_DEBUG=prefill_path:old` for the deterministic
-path rule, `ubatch = 1024` for the chunk size, which was also free-memory-driven); the next round decides
-whether tq3/tq2s is a genuine paged bug (diff confined to one side / layers) or clean (zero diff, tokens
-identical).
+Status: 2026-11-27 — increments A, B and C VERIFIED on the host. Round-trip 9 (after the test-determinism
+pins of round 8, see "The free-memory wedge"): build PASS, no-model ctest 11/11, `state_roundtrip` PASS,
+`qwen35_paged` PASS for **all eight formats** (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2,
+tcq3/tcq2), paged tqserve starts. The paged store reads and writes every self-contained KV format
+byte-identically to the flat store. Remaining for Phase 1: increment D (`q8k-turbo3v`, the one format whose
+flat layout is not self-contained — its scale block must be interleaved per row for paged).
 
 ## Scope (design doc, Phase 1)
 
@@ -169,7 +161,7 @@ increment B; every flat call site (QSA branches, host wrappers, tests) untouched
 |---|---|---|
 | A | plumbing above; flat untouched | host: build + flat ctest (round-trip 3: ctest 11/11, `state_roundtrip` PASS). The first `qwen35_paged` run segfaulted in the page-table fill (host stores into device memory) — fixed in `ccb9f7e` |
 | B | the kernels, writers and guards above; `qwen35_paged` test | host (round-trip 4): build PASS, ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS (paged == flat tokens, 3.29 s), paged tqserve starts |
-| C | self-contained compressed formats (t4k / t4kv / tq3 / tq2 / q8 / q4 / tcq2 / tcq3): reader + writer paged addressing (detail below) | round-trip 8: build PASS, ctest 11/11, 7 of 8 formats PASS (bf16, tq3, t4kv, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2); **tq3/tq2s FAIL** (token 25: flat 1942, paged 198) with the KV byte diff starting at offset 0 by a 2/65535 fp16-scale delta — traced to the timing-based prefill GEMM path differing between the two engines (free-memory wedge), not (yet) to the paged path; pinned in the test, re-running |
+| C | self-contained compressed formats (t4k / t4kv / tq3 / tq2 / q8 / q4 / tcq2 / tcq3): reader + writer paged addressing (detail below) | VERIFIED (round-trip 9): `qwen35_paged` PASS for all eight formats (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2) once the free-memory wedge was pinned (below) |
 | D | `q8k-turbo3v`: interleaved paged row (data + scales), writer and reader together | host: `qwen35_paged` with `TQLLM_KV=q8k-turbo3v` |
 
 Out of Phase 1 scope, deliberately: QSA / TqCache-compact / staged (flat-only with the existing warnings),
@@ -193,15 +185,9 @@ for each format increment C supports (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-
 t4kv before the asymmetric formats as the discriminator, the loop collects every failure instead of
 stopping); increment D adds q8k-turbo3v.
 
-Debug hook (added round 8, for the tq3/tq2s failure): `TQLLM_KV_DUMP=FILE` makes the engine dump the whole
-K/V cache after every prefill — `Qwen35Engine::kv_dump` walks [attn layer][side K/V][logical page] and
-copies each page's rows, in position order, so a flat run and a paged run produce byte-comparable files
-(`KvStore::row` gives each page's first row; one `cudaMemcpy` per page). The test sets the hook to two
-paths, one per engine, and `diff_kv` reports the size and the first differing offsets. Offsets decode
-against the geometry the `kv_dump` stderr line prints (layers, pages, rows per side); positions past the
-904 prefilled tokens are unwritten on both sides and can differ harmlessly. Dump bytes identical → the bug
-is in the reader; a mismatch inside a written position → the writer (or the page addressing) of that
-(layer, side).
+The test also dumps both engines' KV caches (`TQLLM_KV_DUMP`, see "KV byte dump" below) and byte-diffs
+them: dump bytes identical → a remaining token difference is in the reader; a mismatch inside a written
+position (< 904) → the writer, or the page addressing, of that (layer, side).
 
 Coverage note: the 0.8B Q8_0 test model's weights are not TQ3_4S / BF16, so `step()` routes to
 `verify(1) + commit(1)` — the test exercises the fab prefill, `attn_mq_k` (blk = 1, chain2 two-part) +
@@ -211,6 +197,46 @@ host), a follow-up.
 
 The 0.8B model is gated, head_dim 256: decode uses `attention_decode` / `attn_split_k` (not the ungated
 dim-128 `attention_gen128`), so `attention_gen128` stays flat-only in Phase 1.
+
+## The free-memory wedge (found round 8, pinned round 9)
+
+Symptom: `qwen35_paged` failed for tq3/tq2s only (token 25), while every other format — including
+tq3k-tq2v, the identical 112 B K / 80 B V row split — passed. The KV byte dump (round 8) showed the
+differing bytes start at offset 0: the K record of position 0 of the first full-attention layer, written
+before any attention has read the cache, differing by 2/65535 in one fp16 scale (~0.1 %). A misplaced
+record would have shown large, structured differences; this was a small input perturbation.
+
+Root cause: the two engines do not start from bit-identical hidden states, for two independent
+free-memory reasons:
+
+1. `calibrate_prefill()` (qwen35_forward.cpp) live-times the prefill GEMM options and picks a per-format
+   crossover ("I8H: … -> native up to N columns"). The paged pool (one arena per layer × side × page)
+   holds ~20 MB more than the flat pool (one arena per layer × side), so `cudaMemGetInfo` differs and the
+   crossover lands on different sides: flat "native up to 1496 columns" (the whole 904-column prefill goes
+   through the native I8H path) vs paged "714" (the prefill goes through dequant + FP16 GEMM). Those paths
+   round differently at bf16 level, so every MoE/MLP output — hence every later K/V record — differs
+   slightly from the first MoE block on. (The first *attention* layer is not global layer 0; the leading
+   Gated DeltaNet layers already carry MoE blocks, which is why even the K of position 0 differs.)
+2. `NPF` / `NBUF` (the prefill chunk) are also sized from free memory, so even the chunking can differ.
+
+Fix (in the test, not the engine): `TQLLM_DEBUG=prefill_path:old` selects the deterministic, untimed
+prefill-path rule (an existing escape hatch), and `ubatch = 1024` pins the chunk; both runs then take
+identical GEMM paths on identical shapes and start bit-identical. Round 9: all eight formats pass with the
+pins.
+
+Standing lesson: any bit-exact A/B between two engines in this codebase (not just paged vs flat) must pin
+`prefill_path` and the prefill chunk, or the comparison measures the calibration lottery. The pins live in
+`qwen35_paged` today; if a future test needs engine-vs-engine equality, take them from there.
+
+## KV byte dump (debug tool, kept in tree)
+
+`TQLLM_KV_DUMP=FILE` makes the engine dump its whole K/V cache after every prefill — `kv_dump()` in
+qwen35_load.cpp walks [attention layer][side K/V][logical page] and copies each page's rows via
+`KvStore::row`, in position order, so flat and paged dumps of the same model are directly byte-comparable
+(the stderr line prints the geometry: attention layers, pages of N, for decoding offsets). `qwen35_paged`
+uses it around both engines and reports the first differing offsets; the hook in `dflash_begin` is
+inert without the env var. Positions past the last written token are unwritten on both sides and may
+differ harmlessly (the test compares 48 generated tokens as the assertion, the bytes as diagnosis).
 
 ## Host loop
 
