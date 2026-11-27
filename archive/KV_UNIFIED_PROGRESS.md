@@ -4,10 +4,10 @@ Work log for the branch-sharing KV cache port, Phase 1 (paged KV reads in the qw
 Companion to the design doc in `archive/` (do not reference its file name from build/source files;
 `test_archive_not_referenced` fails on such references).
 
-Status: 2026-11-27 — increment A (plumbing) landed; increment B (BF16 paged kernels + writers + guards +
-`qwen35_paged` test) implemented and host-built; first model run segfaulted — root cause found (the page table
-was filled by host stores into device memory; now a host staging vector + `cudaMemcpyAsync`), awaiting the
-host round-trip (incremental build, flat ctest, `qwen35_paged`, paged tqserve start).
+Status: 2026-11-27 — increment A (plumbing) and increment B (BF16 paged kernels + writers + guards +
+`qwen35_paged` test) VERIFIED on the host: build PASS, no-model ctest 11/11, `state_roundtrip` PASS,
+`qwen35_paged` PASS (paged == flat tokens), paged tqserve starts. Next: increment C (self-contained
+compressed formats).
 
 ## Scope (design doc, Phase 1)
 
@@ -124,8 +124,8 @@ call site is untouched. The paged branch is always `pages ? per-position page ba
 
 | # | content | verified |
 |---|---|---|
-| A | plumbing above; flat untouched | host build + flat ctest (round-trip 3: ctest 11/11, `state_roundtrip` PASS); the first `qwen35_paged` run segfaulted in the page-table fill (host stores into device memory) — fixed, awaiting re-run |
-| B | the kernels, writers and guards above; `qwen35_paged` test | host build PASS (all paged kernels compile); `qwen35_paged` pending the re-run |
+| A | plumbing above; flat untouched | host: build + flat ctest (round-trip 3: ctest 11/11, `state_roundtrip` PASS). The first `qwen35_paged` run segfaulted in the page-table fill (host stores into device memory) — fixed in `ccb9f7e` |
+| B | the kernels, writers and guards above; `qwen35_paged` test | host (round-trip 4): build PASS, ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS (paged == flat tokens, 3.29 s), paged tqserve starts |
 | C | self-contained compressed formats (t4k / t4kv / tq3 / tq2): reader + writer paged addressing | host: `qwen35_paged` with `TQLLM_KV=tq3` (and friends) |
 | D | `q8k-turbo3v`: interleaved paged row (data + scales), writer and reader together | host: `qwen35_paged` with `TQLLM_KV=q8k-turbo3v` |
 
