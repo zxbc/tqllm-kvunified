@@ -991,14 +991,35 @@ void cache_write_multi_q8(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, in
     cache_write_multi_q8_k<true><<<dim3(kvheads, n), dim, 0, s>>>(k0, v0, ts, kc, vc, ksc, vsc, dpos0, kvheads, dim);
 }
 
+// Paged Q8 K writer for q8k-turbo3v: the same per-32 absmax quantization as cache_write_multi_q8_k, but the scales
+// sit inside the page — one self-contained record per (position, KV head), [256 int8][8 fp16 scales].
+__global__ void cache_write_multi_q8_paged_k(const __nv_bfloat16 * k0, int ts, uint8_t * c, const int * dpos0, int kvheads,
+                                             int dim, const int64_t * pg, int64_t kv_page) {
+    const int kh = blockIdx.x, tkn = blockIdx.y, d = threadIdx.x, lane = d % 32;
+    const int pos = *dpos0 + tkn;
+    const float kf = __bfloat162float(k0[int64_t(tkn) * ts + kh * dim + d]);
+    float mk = fabsf(kf);
+    for (int o = 16; o; o >>= 1) mk = fmaxf(mk, __shfl_xor_sync(0xffffffffu, mk, o));
+    const __half hk = __float2half_rn(mk / 127.f);
+    const float sk = __half2float(hk);
+    uint8_t * rec = reinterpret_cast<uint8_t *>(pg[pos / kv_page]) + (int64_t(pos % kv_page) * kvheads + kh) * (dim + dim / 32 * 2);
+    rec[d] = uint8_t(int8_t(sk > 0.f ? max(-127, min(127, __float2int_rn(kf / sk))) : 0));
+    if (lane == 0) reinterpret_cast<__half *>(rec + dim)[d / 32] = hk;
+}
+
 void cache_write_multi_q8_turbo3v(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, int8_t * kc,
                                   __half * ksc, Turbo3V256 * vc, const int * dpos0, int kvheads, int dim,
-                                  cudaStream_t s) {
+                                  cudaStream_t s, const int64_t * kpg, const int64_t * vpg, int64_t kv_page) {
     if (dim % 128) throw std::invalid_argument("cache_write_multi_q8_turbo3v: dim must be divisible by 128");
-    cache_write_multi_q8_k<false><<<dim3(kvheads, n), dim, 0, s>>>(k0, nullptr, ts, kc, nullptr, ksc, nullptr, dpos0,
-                                                                   kvheads, dim);
-    cache_write_multi_turbo3_v_k<<<dim3(kvheads * (dim / 128), n), 128, 0, s>>>(v0, ts, vc, dpos0, kvheads, dim,
-                                                                                nullptr, 0);  // flat-only (increment D)
+    if (kpg) {  // paged: self-contained [data | scales] records, no separate scale block
+        if (kv_page <= 0) throw std::invalid_argument("cache_write_multi_q8_turbo3v: a paged cache needs the page size");
+        cache_write_multi_q8_paged_k<<<dim3(kvheads, n), dim, 0, s>>>(k0, ts, reinterpret_cast<uint8_t *>(kc), dpos0,
+                                                                       kvheads, dim, kpg, kv_page);
+    } else
+        cache_write_multi_q8_k<false><<<dim3(kvheads, n), dim, 0, s>>>(k0, nullptr, ts, kc, nullptr, ksc, nullptr, dpos0,
+                                                                       kvheads, dim);
+    cache_write_multi_turbo3_v_k<<<dim3(kvheads * (dim / 128), n), 128, 0, s>>>(v0, ts, vc, dpos0, kvheads, dim, vpg,
+                                                                                kv_page);
 }
 
 void cache_write_multi_t4k_turbo3v(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Turbo4K256 * kc,

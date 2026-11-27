@@ -338,8 +338,9 @@ static void ctv_launch(const __nv_bfloat16 * q, const void * kc, const void * vc
 
 void attention_mq256_q8_turbo3v(const __nv_bfloat16 * q, const int8_t * kc, const Turbo3V256 * vc,
                                const __half * ksc, __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int h,
-                               int kh, float scale, int nsplit, cudaStream_t s, int query_offset) {
-    ctv_launch<false>(q, kc, vc, ksc, y, part, dseq0, nq, h, kh, scale, nsplit, s, query_offset);
+                               int kh, float scale, int nsplit, cudaStream_t s, int query_offset, const int64_t * kpg,
+                               const int64_t * vpg, int64_t kv_page) {
+    ctv_launch<false>(q, kc, vc, ksc, y, part, dseq0, nq, h, kh, scale, nsplit, s, query_offset, kpg, vpg, kv_page);
 }
 
 void attention_mq256_t4k_turbo3v(const __nv_bfloat16 * q, const Turbo4K256 * kc, const Turbo3V256 * vc,

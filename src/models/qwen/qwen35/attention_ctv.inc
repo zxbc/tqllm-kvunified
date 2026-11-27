@@ -120,12 +120,25 @@ __global__ void __launch_bounds__(256, 2) attn_ctv_k(const __nv_bfloat16 * q, co
                                  "l"(kb + (kh * K4B + w * 4)));
                 }
             }
-        } else {
+        } else {  // Q8 K: flat = data block + separate scale block; paged = self-contained [256 int8 | 8 fp16 scales]
+            constexpr int K8B = DIM + 2 * NBK;  // paged record bytes per (position, KV head)
             for (int i = t; i < TILE * (DIM / 16); i += blockDim.x) {
                 const int p = i / (DIM / 16), c = i % (DIM / 16);
-                if (p < n) cp_async16(k8 + (buf * TILE + p) * RS + c * 16, kq + (int64_t(kpos(t0 + p)) * kvheads + kh) * DIM + c * 16);
+                if (p < n) {
+                    const int pos = kpos(t0 + p);
+                    const uint8_t * kb = kpg ? reinterpret_cast<const uint8_t *>(kpg[pos / kv_page]) +
+                                                  int64_t(pos % kv_page) * kvheads * K8B
+                                             : reinterpret_cast<const uint8_t *>(kq) + int64_t(pos) * kvheads * DIM;
+                    cp_async16(k8 + (buf * TILE + p) * RS + c * 16, kb + kh * (kpg ? K8B : DIM) + c * 16);
+                }
             }
-            if (t < n) cp_async16(kss + (buf * TILE + t) * NBK, ksc + (int64_t(kpos(t0 + t)) * kvheads + kh) * NBK);
+            if (t < n) {
+                const int pos = kpos(t0 + t);
+                const __half * ks = kpg ? reinterpret_cast<const __half *>(reinterpret_cast<const uint8_t *>(kpg[pos / kv_page]) +
+                                                                                  int64_t(pos % kv_page) * kvheads * K8B + kh * K8B + DIM)
+                                        : ksc + (int64_t(pos) * kvheads + kh) * NBK;
+                cp_async16(kss + (buf * TILE + t) * NBK, ks);
+            }
         }
     };
     auto stage_v = [&](int buf, int t0) {

@@ -27,12 +27,15 @@ struct KvQ8Turbo3V final : KvFormat {
     size_t key_bytes(int64_t c, int kvh, int hd) const override { const size_t n = size_t(c) * kvh * hd; return n + n / 32 * 2; }
     size_t value_bytes(int64_t c, int kvh, int hd) const override { need256(hd, name()); return size_t(c) * kvh * sizeof(Turbo3V256); }
     void write_and_attend(const KvStep & a) const override {
+        if (a.kc_pages && a.qsa_sel)
+            throw std::invalid_argument("q8k-turbo3v: paged pages with QSA rows (the QSA path is flat-only)");
         const size_t kvn = size_t(a.context) * a.kvheads * a.head_dim;
         auto * k8 = static_cast<int8_t *>(a.kc);
-        auto * ks = reinterpret_cast<__half *>(k8 + kvn);
+        // flat: the scale block follows the data block; paged: the scales sit in the K records (ksc unused)
+        auto * ks = a.kc_pages ? nullptr : reinterpret_cast<__half *>(k8 + kvn);
         auto * v3 = static_cast<Turbo3V256 *>(a.vc);
         tqllm_cuda::cache_write_multi_q8_turbo3v(a.k0, a.k0 + a.kvheads * a.head_dim, a.ts, a.n, k8, ks, v3, a.dpos,
-                                                 a.kvheads, a.head_dim, a.stream);
+                                                 a.kvheads, a.head_dim, a.stream, a.kc_pages, a.vc_pages, a.kv_page);
         if (a.qsa_sel && a.n <= a.nver) {
             tqllm_cuda::attention_ctv_qsa(0, a.q, k8, v3, ks, a.o, a.part, a.dpos + 1, a.n, a.heads, a.kvheads, a.scale, a.split,
                                           a.stream, a.qsa_sel, a.qsa_from, a.qsa_mixed);
@@ -41,7 +44,8 @@ struct KvQ8Turbo3V final : KvFormat {
         for (int off = 0, c = ctv_chunk(a.heads, a.kvheads); off < a.n; off += c) {
             const size_t qoff = size_t(off) * a.heads * a.head_dim;
             tqllm_cuda::attention_mq256_q8_turbo3v(a.q + qoff, k8, v3, ks, a.o + qoff, a.part, a.dpos + 1,
-                                                   std::min(c, a.n - off), a.heads, a.kvheads, a.scale, a.split, a.stream, off);
+                                                   std::min(c, a.n - off), a.heads, a.kvheads, a.scale, a.split, a.stream, off,
+                                                   a.kc_pages, a.vc_pages, a.kv_page);
         }
     }
 };

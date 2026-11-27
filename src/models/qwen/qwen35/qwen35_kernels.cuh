@@ -167,8 +167,11 @@ void cache_write_multi(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int t
 // int8 KV cache write (q8_0 style): one FP16 max-abs scale per 32 values, ksc / vsc [pos][kv head][dim / 32].
 void cache_write_multi_q8(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, int8_t * kc, int8_t * vc,
                           __half * ksc, __half * vsc, const int * dpos0, int kvheads, int dim, cudaStream_t);
+// q8k-turbo3v cache write. Flat: K data block + separate scale block (ksc). Paged (kc_pages): one self-contained
+// [data | scales] record per (position, KV head) in the pages — the reader (attn_ctv_k) takes the same pages.
 void cache_write_multi_q8_turbo3v(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, int8_t * kc,
-                                  __half * ksc, Turbo3V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t);
+                                  __half * ksc, Turbo3V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t,
+                                  const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 // Quality experiments: quantise -> dequantise n rows of K or V (row i at x + i * ts) in place with a KV format:
 // 1 = Turbo3, 2 = Turbo4 (int8 16-level), 3 = llama.cpp-tq3 TQ3_0 (32-value blocks). Other modes: no-op.
 void kv_fakequant(__nv_bfloat16 * x, int ts, int n, int kvheads, int dim, int mode, cudaStream_t);
@@ -259,9 +262,12 @@ void attention_mq256_t4k_turbo3v(const __nv_bfloat16 * q, const Turbo4K256 * kc,
                                  __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int heads, int kvheads,
                                  float scale, int nsplit, cudaStream_t, int query_offset = 0, const int64_t * kc_pages = nullptr,
                                  const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
+// q8k-turbo3v attention. Flat: separate scale block (ksc); paged (kc_pages): the scales sit in the K records,
+// ksc unused. QSA rows (attention_ctv_qsa kind 0) stay flat-only.
 void attention_mq256_q8_turbo3v(const __nv_bfloat16 * q, const int8_t * kc, const Turbo3V256 * vc, const __half * ksc,
                                __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int heads, int kvheads,
-                               float scale, int nsplit, cudaStream_t, int query_offset = 0);
+                               float scale, int nsplit, cudaStream_t, int query_offset = 0, const int64_t * kc_pages = nullptr,
+                               const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 // Bidirectional prefill attention over BF16 q [nq][h][256], k / v [nq + seq0 - 1][kh][256] (*dseq0 = 1 for a fresh
 // sequence): every query sees every key. The causal kernel (attention_mq256_prefill) is the same code, CAUSAL = true.
 void attention_mq256_prefill_bidir(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,

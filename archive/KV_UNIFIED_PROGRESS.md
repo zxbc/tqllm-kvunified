@@ -4,12 +4,12 @@ Work log for the branch-sharing KV cache port, Phase 1 (paged KV reads in the qw
 Companion to the design doc in `archive/` (do not reference its file name from build/source files;
 `test_archive_not_referenced` fails on such references).
 
-Status: 2026-11-27 — increments A, B and C VERIFIED on the host. Round-trip 9 (after the test-determinism
-pins of round 8, see "The free-memory wedge"): build PASS, no-model ctest 11/11, `state_roundtrip` PASS,
-`qwen35_paged` PASS for **all eight formats** (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2,
-tcq3/tcq2), paged tqserve starts. The paged store reads and writes every self-contained KV format
-byte-identically to the flat store. Remaining for Phase 1: increment D (`q8k-turbo3v`, the one format whose
-flat layout is not self-contained — its scale block must be interleaved per row for paged).
+Status: 2026-11-27 — increments A, B and C VERIFIED on the host; increment D (the last format) implemented,
+pending round-trip 10. Round-trip 9 (after the test-determinism pins of round 8, see "The free-memory wedge"):
+build PASS, no-model ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS for **all eight formats**
+(bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2), paged tqserve starts. The paged
+store reads and writes every self-contained KV format byte-identically to the flat store. If D passes with
+`q8k-turbo3v`, Phase 1 is complete: every registered KV format runs paged.
 
 ## Scope (design doc, Phase 1)
 
@@ -157,12 +157,35 @@ increment B; every flat call site (QSA branches, host wrappers, tests) untouched
 - `qwen35_load.cpp` — the paged guard now throws only for `q8k-turbo3v` (the one registered format whose
   flat layout is not self-contained: a separate scale block); the QSA `why` message updated.
 
+## q8k-turbo3v (increment D)
+
+The one format whose flat K layout is not self-contained: one int8 data block `[context][kvh][256]` plus a
+separate scale block `[context][kvh][8 fp16]` (per-32 absmax, plain — not the rotated KvSplit q8 codec, which
+is why `cache_write_multi_qn` was not reusable). Paged, the K side becomes one self-contained record per
+(position, KV head): `[256 int8 | 8 fp16 scales]` = 272 B — the same total bytes per position as the flat
+`key_bytes`, so the pool geometry is unchanged. Same quantization as the flat writer, same V side
+(`cache_write_multi_turbo3_v_k`, already paged from increment C).
+
+- `qwen35.cu` — new `cache_write_multi_q8_paged_k` (per-32 absmax via the warp shuffle, scales into the record);
+  `cache_write_multi_q8_turbo3v` gains trailing page params and branches paged/flat.
+- `attention_ctv.inc` — `attn_ctv_k` Q8-K `stage_k` branch: the paged record is loaded with the same
+  `kpg[pos / kv_page] + (pos % kv_page) * kvheads * 272` arithmetic as the Turbo4-K branch; the scales come
+  from `record + 256` instead of the flat scale block.
+- `attention_fab.inc` — `attention_mq256_q8_turbo3v` forwards the pages to `ctv_launch<false>`.
+- `kv_turbo.cpp` — `KvQ8Turbo3V::write_and_attend` paged-aware (`ks = nullptr` when paged: the scales are in
+  the records); defensive throw for paged + QSA rows (the QSA reader is flat-only, as under the engine `why`
+  chain that forces QSA off with a paged store).
+- `qwen35_load.cpp` — the paged guard no longer throws for `q8k-turbo3v`; `kv_dump` gains `kv_dump_q8k` so a
+  flat dump's q8k K page (the whole context's `[data block | scale block]`) is relaid into the canonical
+  record order the paged store dumps verbatim — both engines then emit one byte stream.
+- `qwen35_kernels.cuh` — the two declarations gain the defaulted page params (defaults in the `.cuh` only).
+
 | # | content | verified |
 |---|---|---|
 | A | plumbing above; flat untouched | host: build + flat ctest (round-trip 3: ctest 11/11, `state_roundtrip` PASS). The first `qwen35_paged` run segfaulted in the page-table fill (host stores into device memory) — fixed in `ccb9f7e` |
 | B | the kernels, writers and guards above; `qwen35_paged` test | host (round-trip 4): build PASS, ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS (paged == flat tokens, 3.29 s), paged tqserve starts |
 | C | self-contained compressed formats (t4k / t4kv / tq3 / tq2 / q8 / q4 / tcq2 / tcq3): reader + writer paged addressing (detail below) | VERIFIED (round-trip 9): `qwen35_paged` PASS for all eight formats (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2) once the free-memory wedge was pinned (below) |
-| D | `q8k-turbo3v`: interleaved paged row (data + scales), writer and reader together | host: `qwen35_paged` with `TQLLM_KV=q8k-turbo3v` |
+| D | `q8k-turbo3v`: self-contained paged K record (data + scales interleaved), writer and reader together, canonical dump order | implemented; pending round-trip 10 (`qwen35_paged` with `TQLLM_KV=q8k-turbo3v`) |
 
 Out of Phase 1 scope, deliberately: QSA / TqCache-compact / staged (flat-only with the existing warnings),
 state export/import on paged (skips layers with null `p` — document or fix later), `tiered` offload
@@ -181,9 +204,9 @@ after the free-memory wedge was found): `TQLLM_DEBUG=prefill_path:old` (set by t
 already set it) so the prefill GEMM path comes from the deterministic rule instead of the live-timed
 `calibrate_prefill`, and `ubatch = 1024` so the prefill chunk does not depend on free memory. The host
 script runs it
-for each format increment C supports (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2 —
+for each format (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2, q8k-turbo3v —
 t4kv before the asymmetric formats as the discriminator, the loop collects every failure instead of
-stopping); increment D adds q8k-turbo3v.
+stopping).
 
 The test also dumps both engines' KV caches (`TQLLM_KV_DUMP`, see "KV byte dump" below) and byte-diffs
 them: dump bytes identical → a remaining token difference is in the reader; a mismatch inside a written
@@ -233,10 +256,13 @@ Standing lesson: any bit-exact A/B between two engines in this codebase (not jus
 `TQLLM_KV_DUMP=FILE` makes the engine dump its whole K/V cache after every prefill — `kv_dump()` in
 qwen35_load.cpp walks [attention layer][side K/V][logical page] and copies each page's rows via
 `KvStore::row`, in position order, so flat and paged dumps of the same model are directly byte-comparable
-(the stderr line prints the geometry: attention layers, pages of N, for decoding offsets). `qwen35_paged`
-uses it around both engines and reports the first differing offsets; the hook in `dflash_begin` is
-inert without the env var. Positions past the last written token are unwritten on both sides and may
-differ harmlessly (the test compares 48 generated tokens as the assertion, the bytes as diagnosis).
+(the stderr line prints the geometry: attention layers, pages of N, for decoding offsets). The canonical
+order is the paged record order `[position][KV head record]`; every format but `q8k-turbo3v` is
+self-contained and dumps verbatim, and a flat q8k K page is relaid out into it (`kv_dump_q8k`, see
+increment D). `qwen35_paged` uses the dumps around both engines and reports the first differing offsets;
+the hook in `dflash_begin` is inert without the env var. Positions past the last written token are
+unwritten on both sides and may differ harmlessly (the test compares 48 generated tokens as the
+assertion, the bytes as diagnosis).
 
 ## Host loop
 
@@ -250,8 +276,8 @@ increment is verified on the GPU host.
   (`nvidia/cuda:13.0.1-devel-ubuntu24.04`, tests enabled, host GPU's compute cap), then runs the qwen35 + kv +
   layering ctest targets, and with the split Qwen3.5-0.8B model: `state_roundtrip` (flat regression) and
   `qwen35_paged` once per KV format (TQLLM_KV loop: bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v,
-  q8/tcq2, tcq3/tcq2 — increments B + C; the loop keeps going past a failure and reports all failures at
-  the end, so one run yields every data point). Last it starts
+  q8/tcq2, tcq3/tcq2, q8k-turbo3v — increments B + C + D; the loop keeps going past a failure and reports
+  all failures at the end, so one run yields every data point). Last it starts
   `tqserve --kv-store paged --kv bf16` and
   waits for the port: tqserve binds its listener only after the model loaded (bind at tqserve.cpp:725, after the
   load at :477), so a TCP connect — polled with bash `/dev/tcp`, the image has no curl/python3 — means the paged

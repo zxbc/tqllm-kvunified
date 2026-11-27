@@ -434,11 +434,10 @@ void Qwen35Engine::alloc_seq_state() {
     if (!kv_pool) {  // first slot: one pool for every slot
         kv_mem = make_cuda_kv_memory(stream);
         const int64_t host = std::min<int64_t>(std::max(0L, opt.kv_host), context_);
-        if (paged) {  // Phase 1 of the KV-unified port: BF16 KV, all device-resident, head_dim 256
+        if (paged) {  // Phase 1 of the KV-unified port: all device-resident KV, head_dim 256. Every format writes
+                      // self-contained records per (position, KV head) into the pages; q8k-turbo3v interleaves its
+                      // scales into the K record (flat keeps the separate scale block)
             if (host) throw std::runtime_error(std::string("--kv-store ") + kvs->name() + ": --kv-host is flat-only so far");
-            if (kvf->compressed() && std::string(kvf->name()) == "q8k-turbo3v")
-                throw std::runtime_error(std::string("--kv-store ") + kvs->name() +
-                                         ": paged pages hold self-contained KV records so far; q8k-turbo3v keeps its scale block flat");
             if (cfg.head_dim != 256) throw std::runtime_error(std::string("--kv-store ") + kvs->name() + ": flat KV only so far");
         }
         // staged: the newest positions stay in a device window (>= 2048: a prefill chunk plus a verify block always
@@ -549,11 +548,29 @@ void Qwen35Engine::alloc_seq_state() {
                                   stream));  // same stream as the KV work: ordered before any reader
 }
 
+// The dump's canonical order for q8k-turbo3v's K is the paged store's own: one self-contained [head_dim int8 |
+// head_dim / 32 fp16 scales] record per (position, KV head). The flat store keeps the scales in a separate block
+// after the data block (one page = the whole context there), so a flat dump is relaid out into it; paged dumps
+// verbatim. Both engines then emit the same byte stream.
+static void kv_dump_q8k(char * b, int64_t npos, int kvh, int hd) {
+    const int64_t sb = hd / 32 * 2, rb = hd + sb;
+    std::vector<char> c(size_t(npos) * size_t(kvh) * size_t(rb));
+    const char * d = b, * s = b + size_t(npos) * size_t(kvh) * hd;
+    for (int64_t i = 0; i < npos; ++i)
+        for (int kh = 0; kh < kvh; ++kh) {
+            char * r = c.data() + (i * kvh + kh) * rb;
+            std::memcpy(r, d + (i * kvh + kh) * hd, hd);
+            std::memcpy(r + hd, s + (i * kvh + kh) * sb, sb);
+        }
+    std::memcpy(b, c.data(), c.size());
+}
+
 void Qwen35Engine::kv_dump(const char * path) {
     // [attn layer a][side K/V][logical page][position in page][KV heads x head-dim record]: the same byte stream a
     // flat run writes, so two dumps differ only where the two stores disagree
     FILE * f = std::fopen(path, "wb");
     if (!f) throw std::runtime_error(std::string("kv_dump: cannot open ") + path);
+    const bool q8k = std::string(kvf->name()) == "q8k-turbo3v";
     const int64_t pg = kv_seq->page(), npg = kv_seq->pages();
     const int64_t rowk = kv_row_bytes(true), rowv = kv_row_bytes(false);
     std::vector<char> buf(size_t(pg) * size_t(rowk > rowv ? rowk : rowv));
@@ -567,6 +584,7 @@ void Qwen35Engine::kv_dump(const char * path) {
                 void * p = kv_seq->row(int(a), key, lp * pg);
                 if (!p) throw std::runtime_error("kv_dump: a page is off-device");
                 ck(cudaMemcpy(buf.data(), p, size_t(pg) * size_t(row), cudaMemcpyDeviceToHost));
+                if (key && q8k && !kv_pages.p) kv_dump_q8k(buf.data(), pg, int(cfg.kvheads), int(cfg.head_dim));
                 if (std::fwrite(buf.data(), 1, size_t(pg) * size_t(row), f) != size_t(pg) * size_t(row))
                     throw std::runtime_error("kv_dump: write failed");
             }
