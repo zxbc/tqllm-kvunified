@@ -519,6 +519,7 @@ void Qwen35Engine::alloc_seq_state() {
                   // truncate / offload) and with --kv-host 0 none leaves the device, so the table outlives the load
         kv_pages = Buf(size_t(attn_layers) * 2 * npl * sizeof(int64_t));
     }
+    std::vector<int64_t> kv_table(paged ? size_t(attn_layers) * 2 * npl : 0);  // host staging: the table is device memory
     const int32_t * dtab = paged ? kv_seq->device_table().data() : nullptr;
     // indexed by every attention / recurrent layer; another rank's layers (--split layer) get empty entries
     for (uint32_t l = 0, a = 0; l < cfg.layers; ++l) {
@@ -527,14 +528,14 @@ void Qwen35Engine::alloc_seq_state() {
             KvRef kr{own ? kv_seq->base(int(a), true) : nullptr};
             KvRef vr{own ? kv_seq->base(int(a), false) : nullptr};
             if (own && paged) {
-                int64_t * t = kv_pages.as<int64_t>() + size_t(a) * 2 * npl;
+                int64_t * t = kv_table.data() + size_t(a) * 2 * npl;
                 for (int64_t lp = 0; lp < npl; ++lp) {
                     const int32_t id = dtab[lp];
                     if (id < 0) throw std::runtime_error("paged KV: a page is not device-resident");
                     t[lp] = (int64_t)kv_pool->page_ptr(KvTier::device, int(a), true, id);
                     t[npl + lp] = (int64_t)kv_pool->page_ptr(KvTier::device, int(a), false, id);
                 }
-                kr.pages = t, vr.pages = t + npl;
+                kr.pages = kv_pages.as<int64_t>() + size_t(a) * 2 * npl, vr.pages = kr.pages + npl;
             }
             key_cache.push_back(kr);
             value_cache.push_back(vr);
@@ -544,6 +545,8 @@ void Qwen35Engine::alloc_seq_state() {
             rec_state.emplace_back(own ? rec_bytes() : 0);  // one buffer, updated in place (see gdn_whole)
         }
     }
+    if (paged) ck(cudaMemcpyAsync(kv_pages.p, kv_table.data(), kv_table.size() * sizeof(int64_t), cudaMemcpyHostToDevice,
+                                  stream));  // same stream as the KV work: ordered before any reader
 }
 
 void Qwen35Engine::allocate() {

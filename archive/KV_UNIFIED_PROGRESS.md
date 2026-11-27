@@ -5,7 +5,9 @@ Companion to the design doc in `archive/` (do not reference its file name from b
 `test_archive_not_referenced` fails on such references).
 
 Status: 2026-11-27 — increment A (plumbing) landed; increment B (BF16 paged kernels + writers + guards +
-`qwen35_paged` test) implemented, awaiting the host round-trip (build, flat ctest, `qwen35_paged`, paged tqserve start).
+`qwen35_paged` test) implemented and host-built; first model run segfaulted — root cause found (the page table
+was filled by host stores into device memory; now a host staging vector + `cudaMemcpyAsync`), awaiting the
+host round-trip (incremental build, flat ctest, `qwen35_paged`, paged tqserve start).
 
 ## Scope (design doc, Phase 1)
 
@@ -80,8 +82,9 @@ The drafter kernels read the DFlash drafter's own ring caches, not the pool: no 
   `qwen35_spec.cpp` (pool refs pass their `.pages`; the MTP buffers pass nothing).
 - `alloc_seq_state` (`qwen35_load.cpp`): `attn_layers` hoisted; paged sizing
   `KvPool(*kv_mem, g, nslots * npl, 0)` (flat: npl = 1, unchanged); the page table built per slot in the
-  `key_cache` loop; paged still throws at the top (until the kernels land), and will then require
-  `opt.kv_host == 0` and force `kv_cmp` off.
+  `key_cache` loop, into a host staging vector uploaded with one `cudaMemcpyAsync` (the `Buf` is
+  `cudaMalloc`'d — the first round-trip's segfault was host stores straight into it); paged still throws at
+  the top (until the kernels land), and will then require `opt.kv_host == 0` and force `kv_cmp` off.
 - Compressed formats route through the multi-token verify path; the single-token `step()` reads uncompressed
   BF16 via `attention_decode` + `cache_write` and gets paged addressing too (increment B).
 
@@ -121,8 +124,8 @@ call site is untouched. The paged branch is always `pages ? per-position page ba
 
 | # | content | verified |
 |---|---|---|
-| A | plumbing above; flat untouched | host build + flat ctest; `--kv-store paged` fails with the "not wired yet" error, not a crash |
-| B | the kernels, writers and guards above; `qwen35_paged` test | implemented — host: flat ctest (regression) + `qwen35_paged` (paged == flat tokens) + paged tqserve start |
+| A | plumbing above; flat untouched | host build + flat ctest (round-trip 3: ctest 11/11, `state_roundtrip` PASS); the first `qwen35_paged` run segfaulted in the page-table fill (host stores into device memory) — fixed, awaiting re-run |
+| B | the kernels, writers and guards above; `qwen35_paged` test | host build PASS (all paged kernels compile); `qwen35_paged` pending the re-run |
 | C | self-contained compressed formats (t4k / t4kv / tq3 / tq2): reader + writer paged addressing | host: `qwen35_paged` with `TQLLM_KV=tq3` (and friends) |
 | D | `q8k-turbo3v`: interleaved paged row (data + scales), writer and reader together | host: `qwen35_paged` with `TQLLM_KV=q8k-turbo3v` |
 
