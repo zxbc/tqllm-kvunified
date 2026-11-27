@@ -573,6 +573,9 @@ private:
     // Per-sequence KV and Gated DeltaNet state of the active slot.
     void alloc_seq_state();
 
+    // All K/V cache bytes in position order, flat and paged alike (TQLLM_KV_DUMP byte-compares the two runs).
+    void kv_dump(const char * path);
+
     void allocate();
 
     Buf v_x, v_m, v_r, v_np, v_in, v_o, v_core, v_act, v_xh, v_xf, v_px, v_pm, v_logits, v_tok, v_amax, v_q, v_qkvc, v_part;

@@ -549,6 +549,35 @@ void Qwen35Engine::alloc_seq_state() {
                                   stream));  // same stream as the KV work: ordered before any reader
 }
 
+void Qwen35Engine::kv_dump(const char * path) {
+    // [attn layer a][side K/V][logical page][position in page][KV heads x head-dim record]: the same byte stream a
+    // flat run writes, so two dumps differ only where the two stores disagree
+    FILE * f = std::fopen(path, "wb");
+    if (!f) throw std::runtime_error(std::string("kv_dump: cannot open ") + path);
+    const int64_t pg = kv_seq->page(), npg = kv_seq->pages();
+    const int64_t rowk = kv_row_bytes(true), rowv = kv_row_bytes(false);
+    std::vector<char> buf(size_t(pg) * size_t(rowk > rowv ? rowk : rowv));
+    uint32_t a = 0;
+    for (uint32_t l = 0; l < cfg.layers; ++l) {
+        if (!lr_.owns(l) || !cfg.full[l]) continue;
+        for (int side = 0; side < 2; ++side) {
+            const bool key = side == 0;
+            const int64_t row = key ? rowk : rowv;
+            for (int64_t lp = 0; lp < npg; ++lp) {
+                void * p = kv_seq->row(int(a), key, lp * pg);
+                if (!p) throw std::runtime_error("kv_dump: a page is off-device");
+                ck(cudaMemcpy(buf.data(), p, size_t(pg) * size_t(row), cudaMemcpyDeviceToHost));
+                if (std::fwrite(buf.data(), 1, size_t(pg) * size_t(row), f) != size_t(pg) * size_t(row))
+                    throw std::runtime_error("kv_dump: write failed");
+            }
+        }
+        ++a;
+    }
+    std::fclose(f);
+    std::fprintf(stderr, "tqllm: kv_dump: %s (%u attention layers, %lld pages of %lld)\n", path, a, (long long)npg,
+                 (long long)pg);
+}
+
 void Qwen35Engine::allocate() {
     const size_t H = cfg.hidden, F = cfg.ffn, hd = cfg.head_dim;
     const size_t lk = size_t(cfg.lin_kheads) * cfg.lin_dk, lv = size_t(cfg.lin_vheads) * cfg.lin_dv;

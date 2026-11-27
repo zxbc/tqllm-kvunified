@@ -7,8 +7,13 @@ Companion to the design doc in `archive/` (do not reference its file name from b
 Status: 2026-11-27 — increments A (plumbing) and B (BF16 paged kernels + writers + guards + `qwen35_paged`
 test) VERIFIED on the host: build PASS, no-model ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS
 (paged == flat tokens), paged tqserve starts. Increment C (self-contained compressed formats) implemented;
-pending host round-trip 5 (`qwen35_paged` across bf16, tq3, tq3/tq2s, tq3k-tq2v, t4kv, t4k-turbo3v, q8/tcq2,
-tcq3/tcq2).
+host round-trip 7 (after two compile-fix commits for increment C): build PASS, ctest 11/11,
+`state_roundtrip` PASS, `qwen35_paged` PASS for bf16 and tq3 (symmetric 112 B rows), FAIL for tq3/tq2s
+(112 B K / 80 B V rows) — first token difference at position 25, a small perturbation, not a wholesale
+stride error. Debug instrumentation staged for the next round: a `TQLLM_KV_DUMP` hook that dumps the whole
+K/V cache after the prefill (both stores, byte-identical layout) plus a byte-diff in the test, and the host
+loop now runs all formats (t4kv first among the rest: symmetric Turbo4/Turbo4, the discriminator for
+asymmetric-row bugs) and collects every failure instead of stopping.
 
 ## Scope (design doc, Phase 1)
 
@@ -160,7 +165,7 @@ increment B; every flat call site (QSA branches, host wrappers, tests) untouched
 |---|---|---|
 | A | plumbing above; flat untouched | host: build + flat ctest (round-trip 3: ctest 11/11, `state_roundtrip` PASS). The first `qwen35_paged` run segfaulted in the page-table fill (host stores into device memory) — fixed in `ccb9f7e` |
 | B | the kernels, writers and guards above; `qwen35_paged` test | host (round-trip 4): build PASS, ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS (paged == flat tokens, 3.29 s), paged tqserve starts |
-| C | self-contained compressed formats (t4k / t4kv / tq3 / tq2 / q8 / q4 / tcq2 / tcq3): reader + writer paged addressing (detail below) | implemented 2026-11-27; pending host round-trip 5 |
+| C | self-contained compressed formats (t4k / t4kv / tq3 / tq2 / q8 / q4 / tcq2 / tcq3): reader + writer paged addressing (detail below) | round-trip 7: build PASS (after two compile-fix commits), ctest 11/11, bf16 PASS, tq3 PASS, **tq3/tq2s FAIL** (token 25: flat 1942, paged 198); the loop then stopped, so the remaining formats are untested |
 | D | `q8k-turbo3v`: interleaved paged row (data + scales), writer and reader together | host: `qwen35_paged` with `TQLLM_KV=q8k-turbo3v` |
 
 Out of Phase 1 scope, deliberately: QSA / TqCache-compact / staged (flat-only with the existing warnings),
@@ -176,8 +181,19 @@ exit 77 without the model). Two engines over the same > 256-token prompt (60-not
 comparison must share the format), `opt.kv_host = 0`, context 1024 (= 4 pages of 256), 48 greedy tokens
 via `select_slot(0)` + the `spec_begin` / `spec_advance` / `spec_finish` loop. The token lists must be
 identical. The KV format is `TQLLM_KV` (default bf16); the two engines share it. The host script runs it
-for each format increment C supports (bf16, tq3, tq3/tq2s, tq3k-tq2v, t4kv, t4k-turbo3v, q8/tcq2, tcq3/tcq2);
-increment D adds q8k-turbo3v.
+for each format increment C supports (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2 —
+t4kv before the asymmetric formats as the discriminator, the loop collects every failure instead of
+stopping); increment D adds q8k-turbo3v.
+
+Debug hook (added round 8, for the tq3/tq2s failure): `TQLLM_KV_DUMP=FILE` makes the engine dump the whole
+K/V cache after every prefill — `Qwen35Engine::kv_dump` walks [attn layer][side K/V][logical page] and
+copies each page's rows, in position order, so a flat run and a paged run produce byte-comparable files
+(`KvStore::row` gives each page's first row; one `cudaMemcpy` per page). The test sets the hook to two
+paths, one per engine, and `diff_kv` reports the size and the first differing offsets. Offsets decode
+against the geometry the `kv_dump` stderr line prints (layers, pages, rows per side); positions past the
+904 prefilled tokens are unwritten on both sides and can differ harmlessly. Dump bytes identical → the bug
+is in the reader; a mismatch inside a written position → the writer (or the page addressing) of that
+(layer, side).
 
 Coverage note: the 0.8B Q8_0 test model's weights are not TQ3_4S / BF16, so `step()` routes to
 `verify(1) + commit(1)` — the test exercises the fab prefill, `attn_mq_k` (blk = 1, chain2 two-part) +
@@ -199,8 +215,9 @@ increment is verified on the GPU host.
 - The script unpacks the tarball to `~/kvunify/src`, builds with the repo's own base image
   (`nvidia/cuda:13.0.1-devel-ubuntu24.04`, tests enabled, host GPU's compute cap), then runs the qwen35 + kv +
   layering ctest targets, and with the split Qwen3.5-0.8B model: `state_roundtrip` (flat regression) and
-  `state_roundtrip` (flat regression) and `qwen35_paged` once per KV format (TQLLM_KV loop: bf16, tq3,
-  tq3/tq2s, tq3k-tq2v, t4kv, t4k-turbo3v, q8/tcq2, tcq3/tcq2 — increments B + C). Last it starts
+  `qwen35_paged` once per KV format (TQLLM_KV loop: bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v,
+  q8/tcq2, tcq3/tcq2 — increments B + C; the loop keeps going past a failure and reports all failures at
+  the end, so one run yields every data point). Last it starts
   `tqserve --kv-store paged --kv bf16` and
   waits for the port: tqserve binds its listener only after the model loaded (bind at tqserve.cpp:725, after the
   load at :477), so a TCP connect — polled with bash `/dev/tcp`, the image has no curl/python3 — means the paged

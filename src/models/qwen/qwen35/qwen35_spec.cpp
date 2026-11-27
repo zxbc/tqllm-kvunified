@@ -1,6 +1,7 @@
 // qwen35 engine: speculative decoding (DFlash, MTP, verify, slots). The class is declared in qwen35_engine.hpp.
 #include "qwen35_rules.hpp"
 #include "qwen35_engine.hpp"
+#include <cstdlib>
 
 namespace tqllm {
 namespace qwen35_detail {
@@ -353,6 +354,7 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
             feat_none = false;
             throw;
         }
+        if (const char * kv_dump_path = std::getenv("TQLLM_KV_DUMP")) kv_dump(kv_dump_path);  // after every prefill
         if (tf_host) {
             if (FILE * f = std::fopen(tf_path, "w")) {
                 for (uint32_t i = 0; i < P; ++i)
