@@ -9,7 +9,9 @@ void gather(const __nv_bfloat16 *, __nv_bfloat16 *, int, int, cudaStream_t);
 void rms(const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, int, float, cudaStream_t);
 void bias(const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, int, cudaStream_t);
 void rope(__nv_bfloat16 *, int, int, int, float, cudaStream_t);
-void cache_write(const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, __nv_bfloat16 *, int, int, int, cudaStream_t);
+// Paged store (kv_page > 0): kc / vc may be null; page row p lives at pages[p / kv_page] + (p % kv_page) * kvheads * dim.
+void cache_write(const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, __nv_bfloat16 *, int, int, int, cudaStream_t,
+                 const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 void scores(const __nv_bfloat16 *, const __nv_bfloat16 *, float *, int, int, int, int, int, float, cudaStream_t);
 void softmax(float *, int, int, int, cudaStream_t);
 void attend(const float *, const __nv_bfloat16 *, __nv_bfloat16 *, int, int, int, int, int, cudaStream_t);
@@ -19,17 +21,20 @@ void swiglu(const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, int, 
 // attention_partial_floats(heads, context, dim) floats.
 int attention_partial_floats(int heads, int context, int dim);
 void attention_decode(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
-                      float * part, int seq, int heads, int kvheads, int dim, float scale, cudaStream_t);
+                      float * part, int seq, int heads, int kvheads, int dim, float scale, cudaStream_t,
+                      const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 // nq queries (q, y: [nq][heads * dim]) at consecutive positions: query z attends to keys [0, seq0 + z). `part` needs
 // nq * attention_partial_floats(heads, seq0 + nq - 1, dim) floats.
 void attention_decode_multi(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
                             __nv_bfloat16 * y, float * part, int seq0, int nq, int heads, int kvheads, int dim, float scale,
-                            cudaStream_t);
+                            cudaStream_t, const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr,
+                            int64_t kv_page = 0);
 // Same with the first query's sequence length read from the device (*dseq0) and the grid sized for max_seq
 // (the longest sequence any query can have), so the launch can live in a CUDA graph.
 void attention_decode_multi_dev(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
                                 __nv_bfloat16 * y, float * part, const int * dseq0, int max_seq, int nq, int heads,
-                                int kvheads, int dim, float scale, cudaStream_t);
+                                int kvheads, int dim, float scale, cudaStream_t, const int64_t * kc_pages = nullptr,
+                                const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 // Multi-query attention for head_dim 256: query z sees keys [0, *dseq0 + z). Linear blocks are split to fit 48 rows.
 // K/V tiles are
 // loaded once per block for all queries; fixed split count (no context-dependent grid). part: attention_mq_partial_floats.
@@ -38,7 +43,8 @@ int attention_mq_partial_floats(int heads, int nq, int nsplit);
 void attention_mq256(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
                      float * part, const int * dseq0, int nq, int heads, int kvheads, float scale, int nsplit,
                      cudaStream_t, int query_offset = 0, const int * par = nullptr,
-                     const int * dep = nullptr);  // dep: node depths (tree), or null for a chain
+                     const int * dep = nullptr, const int64_t * kc_pages = nullptr,
+                     const int64_t * vc_pages = nullptr, int64_t kv_page = 0);  // dep: node depths (tree), or null for a chain
 // attention_mq256's two-part verify block with QSA rows (qwen35_qsa.cuh): a row whose split point is >= from takes its
 // cache part from its selected blocks sel [nq][512] instead of every key below the split point.
 // mixed: the block crosses `from`, so its other rows take the dense cache part
@@ -53,7 +59,8 @@ void attention_qsa_mass(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const
 // the same arithmetic as attention_mq256 with query_offset
 void attention_mq256_prefill(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
                              __nv_bfloat16 * y, float * part, size_t part_floats, const int * dseq0, int nq, int heads,
-                             int kvheads, float scale, int nsplit, cudaStream_t);
+                             int kvheads, float scale, int nsplit, cudaStream_t, const int64_t * kc_pages = nullptr,
+                             const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 // Same with an int8 cache and one FP16 scale per 32 values: ksc / vsc [pos][kv head][8] (cache_write_multi_q8).
 void attention_mq256_q8(const __nv_bfloat16 * q, const int8_t * kc, const int8_t * vc, const __half * ksc,
                         const __half * vsc, __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int heads,

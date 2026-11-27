@@ -11,7 +11,8 @@ template <bool CAUSAL = true>
 __global__ void __launch_bounds__(fab::NW * 32, 1) attn_bf16_prefill_k(const __nv_bfloat16 * q, const __nv_bfloat16 * kc,
                                                                        const __nv_bfloat16 * vc, __nv_bfloat16 * y,
                                                                        const int * dseq0, int nq, int heads, int kvheads,
-                                                                       float scale) {
+                                                                       float scale, const int64_t * kc_pg = nullptr,
+                                                                       const int64_t * vc_pg = nullptr, int64_t kv_page = 0) {
     using namespace fab;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     __nv_bfloat16 * qs = reinterpret_cast<__nv_bfloat16 *>(smem_raw);  // [ROWS][LS]
@@ -25,14 +26,20 @@ __global__ void __launch_bounds__(fab::NW * 32, 1) attn_bf16_prefill_k(const __n
     const int key_end = CAUSAL ? seq0 + q_hi : seq0 + nq - 1, ntile = (key_end + TILE - 1) / TILE;
     const int mask_from = CAUSAL ? seq0 + q_lo : key_end;
 
-    auto stage = [&](int buf, int t0) {
+    auto stage = [&](int buf, int t0) {  // paged: the 32-key tile spans at most two pages
         for (int i = t; i < TILE * (DIM / 8); i += NW * 32) {
             const int p = i / (DIM / 8), c = i % (DIM / 8);
             __nv_bfloat16 * dk = ks + (buf * TILE + p) * LS + c * 8, * dv = vs + (buf * TILE + p) * LS + c * 8;
             if (t0 + p < key_end) {
-                const int64_t src = (int64_t(t0 + p) * kvheads + kh) * DIM + c * 8;
-                cp_async16(dk, kc + src);
-                cp_async16(dv, vc + src);
+                const int key = t0 + p;
+                const __nv_bfloat16 * krow = kc_pg ? reinterpret_cast<const __nv_bfloat16 *>(kc_pg[key / kv_page]) +
+                                                                 int64_t(key % kv_page) * kvheads * DIM
+                                                   : kc + int64_t(key) * kvheads * DIM;
+                const __nv_bfloat16 * vrow = vc_pg ? reinterpret_cast<const __nv_bfloat16 *>(vc_pg[key / kv_page]) +
+                                                                 int64_t(key % kv_page) * kvheads * DIM
+                                                   : vc + int64_t(key) * kvheads * DIM;
+                cp_async16(dk, krow + kh * DIM + c * 8);
+                cp_async16(dv, vrow + kh * DIM + c * 8);
             } else {  // zero tail: 0 * stale NaN in the MMA
                 *reinterpret_cast<uint4 *>(dk) = make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4 *>(dv) = make_uint4(0, 0, 0, 0);
@@ -150,7 +157,9 @@ template <int DIM>
 __global__ void __launch_bounds__(DIM) attn_blk_k(const __nv_bfloat16 * q, const __nv_bfloat16 * kc,
                                                   const __nv_bfloat16 * vc, float * part, const int * dseq0,
                                                   const int * par, const int * dep, int heads, int kvheads, float scale,
-                                                  int nsplit, int pstride, __nv_bfloat16 * y) {
+                                                  int nsplit, int pstride, __nv_bfloat16 * y,
+                                                   const int64_t * kc_pg = nullptr, const int64_t * vc_pg = nullptr,
+                                                   int64_t kv_page = 0) {
     constexpr int MAXK = 64;  // qpos - split + 1 <= TREE_MAX_DEPTH + 32
     __shared__ float sc[MAXK];
     __shared__ int slot[MAXK];
@@ -167,8 +176,11 @@ __global__ void __launch_bounds__(DIM) attn_blk_k(const __nv_bfloat16 * q, const
     // scores: one warp per key, 8 dims per lane, fixed-order warp reduction
     const uint4 qv = *reinterpret_cast<const uint4 *>(q + (int64_t(z) * heads + h) * DIM + lane * 8);
     const auto * qh = reinterpret_cast<const __nv_bfloat162 *>(&qv);
-    for (int i = wid; i < nk; i += DIM / 32) {
-        const uint4 kv = *reinterpret_cast<const uint4 *>(kc + (int64_t(slot[i]) * kvheads + kh) * DIM + lane * 8);
+    for (int i = wid; i < nk; i += DIM / 32) {  // paged: the slot's page base, in-page row stride as in the flat layout
+        const __nv_bfloat16 * krow = kc_pg ? reinterpret_cast<const __nv_bfloat16 *>(kc_pg[slot[i] / kv_page]) +
+                                                      int64_t(slot[i] % kv_page) * kvheads * DIM
+                                           : kc + int64_t(slot[i]) * kvheads * DIM;
+        const uint4 kv = *reinterpret_cast<const uint4 *>(krow + kh * DIM + lane * 8);
         const auto * kh2 = reinterpret_cast<const __nv_bfloat162 *>(&kv);
         float v = 0.f;
 #pragma unroll
@@ -189,7 +201,10 @@ __global__ void __launch_bounds__(DIM) attn_blk_k(const __nv_bfloat16 * q, const
     for (int i = 0; i < nk; ++i) {
         const float pr = __expf(sc[i] - m);
         l += pr;
-        o += pr * __bfloat162float(vc[(int64_t(slot[i]) * kvheads + kh) * DIM + d]);
+        const __nv_bfloat16 * vrow = vc_pg ? reinterpret_cast<const __nv_bfloat16 *>(vc_pg[slot[i] / kv_page]) +
+                                                       int64_t(slot[i] % kv_page) * kvheads * DIM
+                                            : vc + int64_t(slot[i]) * kvheads * DIM;
+        o += pr * __bfloat162float(vrow[kh * DIM + d]);
     }
     (void) dep;
     const float * base = part + (int64_t(z) * heads + h) * pstride * (DIM + 2);
@@ -214,7 +229,8 @@ __global__ void __launch_bounds__(DIM) attn_blk_k(const __nv_bfloat16 * q, const
 template <bool Q8, bool TURBO3V>
 void mq_launch(const __nv_bfloat16 * q, const void * kc, const void * vc, const __half * ksc, const __half * vsc,
                __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int h, int kh, float scale, int nsplit,
-               cudaStream_t s, int query_offset, const int * par = nullptr, const int * dep = nullptr) {
+               cudaStream_t s, int query_offset, const int * par = nullptr, const int * dep = nullptr,
+               const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr, int64_t kv_page = 0) {
     if (h <= 0 || kh <= 0 || h % kh || h / kh > MQ_MAXROWS || nq <= 0)
         throw std::invalid_argument("attention_mq256: invalid head or query count");
     constexpr int DIM = 256, KS = DIM + 8;
@@ -238,11 +254,11 @@ void mq_launch(const __nv_bfloat16 * q, const void * kc, const void * vc, const 
             if (dep == nullptr && z0) throw std::invalid_argument("tree attention: > 8 queries need node depths");
             attn_mq_k<DIM, Q8, TURBO3V><<<dim3(kh, nsplit), DIM, smem, s>>>(
                 q + int64_t(z0) * h * DIM, kc, vc, ksc, vsc, part + int64_t(z0) * h * (nsplit + 1) * (DIM + 2), dseq0, nz, h,
-                kh, scale, nsplit, 0, nsplit + 1, 1, dep ? dep + z0 : nullptr);
+                kh, scale, nsplit, 0, nsplit + 1, 1, dep ? dep + z0 : nullptr, nullptr, 0, kc_pages, vc_pages, kv_page);
         }
         attn_blk_k<DIM><<<dim3(h, nq), DIM, 0, s>>>(q, static_cast<const __nv_bfloat16 *>(kc),
                                                     static_cast<const __nv_bfloat16 *>(vc), part, dseq0, par, dep, h, kh,
-                                                    scale, nsplit, nsplit + 1, y);
+                                                    scale, nsplit, nsplit + 1, y, kc_pages, vc_pages, kv_page);
         return;
     }
     const int qmax = MQ_MAXROWS / (h / kh);
@@ -250,20 +266,24 @@ void mq_launch(const __nv_bfloat16 * q, const void * kc, const void * vc, const 
         const int nz = std::min(qmax, nq - z0);
         const int64_t offset = int64_t(z0) * h * DIM;
         attn_mq_k<DIM, Q8, TURBO3V><<<dim3(kh, nsplit), DIM, smem, s>>>(
-            q + offset, kc, vc, ksc, vsc, part, dseq0, nz, h, kh, scale, nsplit, query_offset + z0, nsplit, 0);
+            q + offset, kc, vc, ksc, vsc, part, dseq0, nz, h, kh, scale, nsplit, query_offset + z0, nsplit, 0, nullptr,
+            nullptr, 0, kc_pages, vc_pages, kv_page);
         attn_gen_merge_k<DIM><<<dim3(h, nz), DIM, 0, s>>>(part, y + offset, nsplit, h);
     }
 }
 
 void attention_mq256(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
                      float * part, const int * dseq0, int nq, int h, int kh, float scale, int nsplit, cudaStream_t s,
-                     int query_offset, const int * par, const int * dep) {
-    mq_launch<false, false>(q, kc, vc, nullptr, nullptr, y, part, dseq0, nq, h, kh, scale, nsplit, s, query_offset, par, dep);
+                     int query_offset, const int * par, const int * dep, const int64_t * kc_pages,
+                     const int64_t * vc_pages, int64_t kv_page) {
+    mq_launch<false, false>(q, kc, vc, nullptr, nullptr, y, part, dseq0, nq, h, kh, scale, nsplit, s, query_offset, par,
+                            dep, kc_pages, vc_pages, kv_page);
 }
 
 void attention_mq256_prefill(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
                              __nv_bfloat16 * y, float * /*part*/, size_t /*part_floats*/, const int * dseq0, int nq, int h,
-                             int kh, float scale, int /*nsplit*/, cudaStream_t s) {
+                             int kh, float scale, int /*nsplit*/, cudaStream_t s, const int64_t * kc_pages,
+                             const int64_t * vc_pages, int64_t kv_page) {
     static bool configured = false;
     if (!configured) {
         if (cudaFuncSetAttribute(attn_bf16_prefill_k<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(fab::smem())) !=
@@ -271,8 +291,10 @@ void attention_mq256_prefill(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, 
             throw std::runtime_error("attention_mq256_prefill: 99 KB of shared memory per block unavailable");
         configured = true;
     }
+    if (kc_pages && kv_page <= 0) throw std::invalid_argument("attention_mq256_prefill: a paged cache needs the page size");
     const int blocks = ((h / kh) * nq + fab::ROWS - 1) / fab::ROWS;
-    attn_bf16_prefill_k<true><<<dim3(kh, blocks), fab::NW * 32, fab::smem(), s>>>(q, kc, vc, y, dseq0, nq, h, kh, scale);
+    attn_bf16_prefill_k<true><<<dim3(kh, blocks), fab::NW * 32, fab::smem(), s>>>(
+        q, kc, vc, y, dseq0, nq, h, kh, scale, kc_pages, vc_pages, kv_page);
 }
 
 void attention_mq256_prefill_bidir(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,

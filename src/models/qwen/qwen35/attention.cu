@@ -20,7 +20,8 @@ template <int DIM> __host__ __device__ constexpr int att_chunk() { return DIM <=
 
 template <int DIM>
 __global__ void attn_split_k(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, float * part,
-                             int seq0, int heads, int kvheads, float scale, int nsplit, const int * dseq0 = nullptr) {
+                             int seq0, int heads, int kvheads, float scale, int nsplit, const int * dseq0 = nullptr,
+                             const int64_t * kc_pg = nullptr, const int64_t * vc_pg = nullptr, int64_t kv_page = 0) {
     if (dseq0) seq0 = *dseq0;
     const int z = blockIdx.z, seq = seq0 + z;  // query z of a verify batch sees seq0 + z keys (causal)
     if (int(blockIdx.y) * att_chunk<DIM>() >= seq) return;
@@ -36,10 +37,13 @@ __global__ void attn_split_k(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, 
 
     for (int i = t; i < g * DIM; i += blockDim.x)
         qs[i / DIM][i % DIM] = __bfloat162float(q[(kh * g + i / DIM) * DIM + i % DIM]);
-    for (int i = t; i < n * (DIM / 8); i += blockDim.x) {
+    for (int i = t; i < n * (DIM / 8); i += blockDim.x) {  // paged: the chunk spans at most two pages
         const int p = i / (DIM / 8), c = i % (DIM / 8);
-        reinterpret_cast<uint4 *>(&vs[p][0])[c] =
-            reinterpret_cast<const uint4 *>(vc + (int64_t(start + p) * kvheads + kh) * DIM)[c];
+        const int64_t pos = start + p;
+        const __nv_bfloat16 * vrow = vc_pg ? reinterpret_cast<const __nv_bfloat16 *>(vc_pg[pos / kv_page]) +
+                                                        int64_t(pos % kv_page) * kvheads * DIM
+                                           : vc + pos * kvheads * DIM;
+        reinterpret_cast<uint4 *>(&vs[p][0])[c] = reinterpret_cast<const uint4 *>(vrow + kh * DIM)[c];
     }
     __syncthreads();
 
@@ -47,7 +51,11 @@ __global__ void attn_split_k(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, 
         float s[ATT_MAXG];
         for (int h = 0; h < ATT_MAXG; ++h) s[h] = 0.f;
         if (t < n) {
-            const uint4 * kr = reinterpret_cast<const uint4 *>(kc + (int64_t(start + t) * kvheads + kh) * DIM);
+            const int64_t pos = start + t;
+            const __nv_bfloat16 * krow = kc_pg ? reinterpret_cast<const __nv_bfloat16 *>(kc_pg[pos / kv_page]) +
+                                                          int64_t(pos % kv_page) * kvheads * DIM
+                                               : kc + pos * kvheads * DIM;
+            const uint4 * kr = reinterpret_cast<const uint4 *>(krow + kh * DIM);
             for (int c = 0; c < DIM / 8; ++c) {
                 const uint4 raw = kr[c];
                 const __nv_bfloat16 * kv = reinterpret_cast<const __nv_bfloat16 *>(&raw);
@@ -117,9 +125,12 @@ __global__ void attn_merge_k(const float * part, __nv_bfloat16 * y, int nsplit_m
 
 template <int DIM>
 void launch(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y, float * part,
-            int seq0, int nq, int h, int kh, float scale, cudaStream_t s) {
+            int seq0, int nq, int h, int kh, float scale, cudaStream_t s, const int64_t * kc_pages = nullptr,
+            const int64_t * vc_pages = nullptr, int64_t kv_page = 0) {
+    if (kc_pages && kv_page <= 0) throw std::invalid_argument("attention_decode: a paged cache needs the page size");
     const int nsplit = (seq0 + nq - 1 + att_chunk<DIM>() - 1) / att_chunk<DIM>();  // for the longest query
-    attn_split_k<DIM><<<dim3(kh, nsplit, nq), 128, 0, s>>>(q, kc, vc, part, seq0, h, kh, scale, nsplit);
+    attn_split_k<DIM><<<dim3(kh, nsplit, nq), 128, 0, s>>>(q, kc, vc, part, seq0, h, kh, scale, nsplit, nullptr, kc_pages,
+                                                           vc_pages, kv_page);
     attn_merge_k<DIM><<<dim3(h, nq), DIM, 0, s>>>(part, y, nsplit, seq0, h);
 }
 
@@ -198,7 +209,9 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
                                                  const __half * ksc, const __half * vsc, float * part,
                                                  const int * dseq0, int nq, int heads, int kvheads, float scale,
                                                  int nsplit, int query_offset, int pstride, int blk,
-                                                 const int * dep = nullptr, const int32_t * sel = nullptr, int from = 0) {
+                                                 const int * dep = nullptr, const int32_t * sel = nullptr, int from = 0,
+                                                 const int64_t * kc_pg = nullptr, const int64_t * vc_pg = nullptr,
+                                                 int64_t kv_page = 0) {
     constexpr int SEL_KEYS = 2048;  // 512 blocks of 4
     if constexpr (SEL) {
         const int z = blockIdx.z;
@@ -266,15 +279,20 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
             }
             asm volatile("cp.async.commit_group;\n" ::);
         } else {
-            for (int i = t; i < MQ_TILE * (DIM / 8); i += blockDim.x) {
+            for (int i = t; i < MQ_TILE * (DIM / 8); i += blockDim.x) {  // paged: the 32-key tile spans at most two pages
                 const int p = i / (DIM / 8), c = i % (DIM / 8);
                 __nv_bfloat16 * dk = kbuf + (buf * MQ_TILE + p) * KS + c * 8, * dv = vbuf + (buf * MQ_TILE + p) * KS + c * 8;
                 if (p < n) {
                     int key = t0 + p;
                     if constexpr (SEL) key = sel[key / 4] * 4 + key % 4;
-                    const int64_t src = (int64_t(key) * kvheads + kh) * DIM + c * 8;
-                    cp_async16(dk, kc + src);
-                    cp_async16(dv, vc + src);
+                    const __nv_bfloat16 * krow = kc_pg ? reinterpret_cast<const __nv_bfloat16 *>(kc_pg[key / kv_page]) +
+                                                                 int64_t(key % kv_page) * kvheads * DIM
+                                                       : kc + int64_t(key) * kvheads * DIM;
+                    const __nv_bfloat16 * vrow = vc_pg ? reinterpret_cast<const __nv_bfloat16 *>(vc_pg[key / kv_page]) +
+                                                                 int64_t(key % kv_page) * kvheads * DIM
+                                                       : vc + int64_t(key) * kvheads * DIM;
+                    cp_async16(dk, krow + kh * DIM + c * 8);
+                    cp_async16(dv, vrow + kh * DIM + c * 8);
                 } else {  // zero tail: 0 * stale NaN in the MMA
                     *reinterpret_cast<uint4 *>(dk) = make_uint4(0, 0, 0, 0);
                     *reinterpret_cast<uint4 *>(dv) = make_uint4(0, 0, 0, 0);
@@ -461,28 +479,32 @@ int attention_partial_floats(int heads, int context, int dim) {
 }
 
 void attention_decode(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
-                      float * part, int seq, int h, int kh, int d, float scale, cudaStream_t s) {
+                      float * part, int seq, int h, int kh, int d, float scale, cudaStream_t s, const int64_t * kc_pages,
+                      const int64_t * vc_pages, int64_t kv_page) {
     if (h % kh || h / kh > ATT_MAXG) throw std::invalid_argument("attention_decode: <= 8 query heads per KV head");
-    if (d == 64) launch<64>(q, kc, vc, y, part, seq, 1, h, kh, scale, s);
-    else if (d == 256) launch<256>(q, kc, vc, y, part, seq, 1, h, kh, scale, s);
+    if (d == 64) launch<64>(q, kc, vc, y, part, seq, 1, h, kh, scale, s, kc_pages, vc_pages, kv_page);
+    else if (d == 256) launch<256>(q, kc, vc, y, part, seq, 1, h, kh, scale, s, kc_pages, vc_pages, kv_page);
     else throw std::invalid_argument("attention_decode: head_dim must be 64 or 256");
 }
 
 void attention_decode_multi_dev(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
                                 __nv_bfloat16 * y, float * part, const int * dseq0, int max_seq, int nq, int h, int kh,
-                                int d, float scale, cudaStream_t s) {
+                                int d, float scale, cudaStream_t s, const int64_t * kc_pages, const int64_t * vc_pages,
+                                int64_t kv_page) {
     if (d != 256 || h % kh || h / kh > ATT_MAXG) throw std::invalid_argument("attention_decode_multi_dev: head_dim 256");
+    if (kc_pages && kv_page <= 0) throw std::invalid_argument("attention_decode_multi_dev: a paged cache needs the page size");
     const int nsplit = (max_seq + att_chunk<256>() - 1) / att_chunk<256>();
-    attn_split_k<256><<<dim3(kh, nsplit, nq), 128, 0, s>>>(q, kc, vc, part, 0, h, kh, scale, nsplit, dseq0);
+    attn_split_k<256><<<dim3(kh, nsplit, nq), 128, 0, s>>>(q, kc, vc, part, 0, h, kh, scale, nsplit, dseq0, kc_pages, vc_pages,
+                                                           kv_page);
     attn_merge_k<256><<<dim3(h, nq), 256, 0, s>>>(part, y, nsplit, 0, h, dseq0);
 }
 
 void attention_decode_multi(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
                             __nv_bfloat16 * y, float * part, int seq0, int nq, int h, int kh, int d, float scale,
-                            cudaStream_t s) {
+                            cudaStream_t s, const int64_t * kc_pages, const int64_t * vc_pages, int64_t kv_page) {
     if (h % kh || h / kh > ATT_MAXG) throw std::invalid_argument("attention_decode: <= 8 query heads per KV head");
-    if (d == 64) launch<64>(q, kc, vc, y, part, seq0, nq, h, kh, scale, s);
-    else if (d == 256) launch<256>(q, kc, vc, y, part, seq0, nq, h, kh, scale, s);
+    if (d == 64) launch<64>(q, kc, vc, y, part, seq0, nq, h, kh, scale, s, kc_pages, vc_pages, kv_page);
+    else if (d == 256) launch<256>(q, kc, vc, y, part, seq0, nq, h, kh, scale, s, kc_pages, vc_pages, kv_page);
     else throw std::invalid_argument("attention_decode: head_dim must be 64 or 256");
 }
 

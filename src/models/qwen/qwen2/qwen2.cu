@@ -28,12 +28,20 @@ __global__ void rope_k(__nv_bfloat16 * x,int heads,int dim,int pos,float theta) 
     x[i]=__float2bfloat16_rn(a*c-b*s);
     x[i+half]=__float2bfloat16_rn(a*s+b*c);
 }
-__global__ void cache_k(const __nv_bfloat16 * k,const __nv_bfloat16 * v,__nv_bfloat16 * kc,__nv_bfloat16 * vc,int pos,int kvh,int dim) {
+__global__ void cache_k(const __nv_bfloat16 * k,const __nv_bfloat16 * v,__nv_bfloat16 * kc,__nv_bfloat16 * vc,int pos,int kvh,int dim,
+                        const int64_t * kpg,const int64_t * vpg,int64_t kv_page) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<kvh*dim){
-        int64_t dst=int64_t(pos)*kvh*dim+i;
-        kc[dst]=k[i];
-        vc[dst]=v[i];
+        __nv_bfloat16 *kp,*vp;
+        if(kpg){ // paged: the row's page base, in-page row stride as in the flat layout
+            kp=reinterpret_cast<__nv_bfloat16 *>(kpg[pos/kv_page])+int64_t(pos%kv_page)*kvh*dim+i;
+            vp=reinterpret_cast<__nv_bfloat16 *>(vpg[pos/kv_page])+int64_t(pos%kv_page)*kvh*dim+i;
+        }else{
+            int64_t dst=int64_t(pos)*kvh*dim+i;
+            kp=kc+dst;vp=vc+dst;
+        }
+        *kp=k[i];
+        *vp=v[i];
     }
 }
 __global__ void scores_k(const __nv_bfloat16 * q,const __nv_bfloat16 * kc,float * score,int seq,int ctx,int heads,int kvheads,int dim,float scale) {
@@ -124,7 +132,10 @@ void gather(const __nv_bfloat16*w,__nv_bfloat16*y,int tok,int n,cudaStream_t s){
 void rms(const __nv_bfloat16*x,const __nv_bfloat16*w,__nv_bfloat16*y,int n,float e,cudaStream_t s){rms_k<<<1,256,0,s>>>(x,w,y,n,e);}
 void bias(const __nv_bfloat16*x,const __nv_bfloat16*b,__nv_bfloat16*y,int n,cudaStream_t s){bias_k<<<(n+255)/256,256,0,s>>>(x,b,y,n);}
 void rope(__nv_bfloat16*x,int h,int d,int p,float t,cudaStream_t s){rope_k<<<(h*d+255)/256,256,0,s>>>(x,h,d,p,t);}
-void cache_write(const __nv_bfloat16*k,const __nv_bfloat16*v,__nv_bfloat16*kc,__nv_bfloat16*vc,int p,int h,int d,cudaStream_t s){cache_k<<<(h*d+255)/256,256,0,s>>>(k,v,kc,vc,p,h,d);}
+void cache_write(const __nv_bfloat16*k,const __nv_bfloat16*v,__nv_bfloat16*kc,__nv_bfloat16*vc,int p,int h,int d,cudaStream_t s,
+                 const int64_t * kpg,const int64_t * vpg,int64_t kv_page){
+    if(kpg&&kv_page<=0)throw std::invalid_argument("cache_write: a paged cache needs the page size");
+    cache_k<<<(h*d+255)/256,256,0,s>>>(k,v,kc,vc,p,h,d,kpg,vpg,kv_page);}
 void scores(const __nv_bfloat16*q,const __nv_bfloat16*k,float*x,int seq,int ctx,int h,int kh,int d,float scale,cudaStream_t s){scores_k<<<dim3(h,seq),64,0,s>>>(q,k,x,seq,ctx,h,kh,d,scale);}
 void softmax(float*x,int seq,int ctx,int h,cudaStream_t s){softmax_k<<<h,256,0,s>>>(x,seq,ctx,h);}
 void attend(const float*a,const __nv_bfloat16*v,__nv_bfloat16*y,int seq,int ctx,int h,int kh,int d,cudaStream_t s){attend_k<<<h,d,0,s>>>(a,v,y,seq,ctx,h,kh,d);}

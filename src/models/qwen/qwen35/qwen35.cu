@@ -485,11 +485,20 @@ __global__ void rope_partial_multi_k(__nv_bfloat16 * x, int ts, int heads, int d
 }
 
 __global__ void cache_write_multi_k(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, __nv_bfloat16 * kc,
-                                    __nv_bfloat16 * vc, const int * dpos0, int width, int ring) {
+                                    __nv_bfloat16 * vc, const int * dpos0, int width, int ring,
+                                    const int64_t * kpg, const int64_t * vpg, int64_t kv_page) {
     const int pos0 = *dpos0;
     const int tkn = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) return;
-    const int64_t dst = int64_t(ring ? (pos0 + tkn) % ring : pos0 + tkn) * width + i;
+    const int pos = pos0 + tkn;
+    if (kpg) {  // paged: the token's page base, in-page row stride as in the flat layout
+        __nv_bfloat16 * kp = reinterpret_cast<__nv_bfloat16 *>(kpg[pos / kv_page]) + int64_t(pos % kv_page) * width + i;
+        __nv_bfloat16 * vp = reinterpret_cast<__nv_bfloat16 *>(vpg[pos / kv_page]) + int64_t(pos % kv_page) * width + i;
+        *kp = k0[int64_t(tkn) * ts + i];
+        *vp = v0[int64_t(tkn) * ts + i];
+        return;
+    }
+    const int64_t dst = int64_t(ring ? pos % ring : pos) * width + i;
     kc[dst] = k0[int64_t(tkn) * ts + i];
     vc[dst] = v0[int64_t(tkn) * ts + i];
 }
@@ -941,9 +950,13 @@ void rope_partial_multi(__nv_bfloat16 * x, int ts, int n, int heads, int dim, in
 }
 
 void cache_write_multi(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, __nv_bfloat16 * kc,
-                       __nv_bfloat16 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t s, int ring) {
+                       __nv_bfloat16 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t s, int ring,
+                       const int64_t * kc_pages, const int64_t * vc_pages, int64_t kv_page) {
     const int width = kvheads * dim;
-    cache_write_multi_k<<<dim3((width + 255) / 256, n), 256, 0, s>>>(k0, v0, ts, kc, vc, dpos0, width, ring);
+    if (kc_pages && (ring || kv_page <= 0))
+        throw std::invalid_argument("cache_write_multi: a paged cache takes no ring and needs the page size");
+    cache_write_multi_k<<<dim3((width + 255) / 256, n), 256, 0, s>>>(k0, v0, ts, kc, vc, dpos0, width, ring, kc_pages,
+                                                                      vc_pages, kv_page);
 }
 
 void sigmoid_gate_multi(__nv_bfloat16 * o, const __nv_bfloat16 * qg0, int ts, int n, int heads, int dim, cudaStream_t s) {

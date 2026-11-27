@@ -160,8 +160,10 @@ int dflash_retrieve_build(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, con
 void rope_partial_multi(__nv_bfloat16 * x, int ts, int n, int heads, int dim, int rot, const int * dpos0, float theta,
                         cudaStream_t, const int * dep = nullptr, const int * mpos = nullptr, int3 sec = {0, 0, 0});
 // KV cache write for n tokens at positions pos0 + i; k/v of token i at k0/v0 + i * ts. ring > 0: slot = pos % ring.
+// Paged store (kv_page > 0): kc / vc may be null; row p lives at pages[p / kv_page] + (p % kv_page) * kvheads * dim.
 void cache_write_multi(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, __nv_bfloat16 * kc,
-                       __nv_bfloat16 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t, int ring = 0);
+                       __nv_bfloat16 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t, int ring = 0,
+                       const int64_t * kc_pages = nullptr, const int64_t * vc_pages = nullptr, int64_t kv_page = 0);
 // int8 KV cache write (q8_0 style): one FP16 max-abs scale per 32 values, ksc / vsc [pos][kv head][dim / 32].
 void cache_write_multi_q8(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, int8_t * kc, int8_t * vc,
                           __half * ksc, __half * vsc, const int * dpos0, int kvheads, int dim, cudaStream_t);

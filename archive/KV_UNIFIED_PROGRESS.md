@@ -4,7 +4,8 @@ Work log for the branch-sharing KV cache port, Phase 1 (paged KV reads in the qw
 Companion to the design doc in `archive/` (do not reference its file name from build/source files;
 `test_archive_not_referenced` fails on such references).
 
-Status: 2026-11-27 — increment A (plumbing) landed; increment B (BF16 paged kernels + test) in flight.
+Status: 2026-11-27 — increment A (plumbing) landed; increment B (BF16 paged kernels + writers + guards +
+`qwen35_paged` test) implemented, awaiting the host round-trip (build, flat ctest, `qwen35_paged`, paged tqserve start).
 
 ## Scope (design doc, Phase 1)
 
@@ -84,12 +85,44 @@ The drafter kernels read the DFlash drafter's own ring caches, not the pool: no 
 - Compressed formats route through the multi-token verify path; the single-token `step()` reads uncompressed
   BF16 via `attention_decode` + `cache_write` and gets paged addressing too (increment B).
 
-## Increments
+## Kernels, writers and guards (increment B)
+
+All changed signatures take trailing `kc_pages / vc_pages / kv_page` (default null / 0), so every existing flat
+call site is untouched. The paged branch is always `pages ? per-position page base : the old flat arithmetic`
+(a wrong paged path cannot change flat output). The in-page row stride equals the flat row stride, and
+`kv_page = kv_pool->geometry().page` (256 paged).
+
+- `qwen2.cu` / `qwen2_kernels.cuh` — `cache_k` + `cache_write` (the single-token writer shared with qwen2;
+  `attention_decode` and friends are declared here, defined in the qwen35 attention).
+- `attention.cu` — `attn_split_k` (decode: V-staging + K loop, a tile of 64/128 keys spans <= 2 pages),
+  `attn_mq_k` (verify, BF16 stage: per-key row base after the SEL remap; the Q8 / turbo3v branches are
+  increments C/D), and the `attention_decode` / `attention_decode_multi*` wrappers (page-size check).
+- `attention_fab.inc` — `attn_bf16_prefill_k` (per-key row base in the 32-key tile stage), `attn_blk_k`
+  (per-slot row base for the K score read and the V value-sum read), `mq_launch` (forwards to both
+  `attn_mq_k` call sites and `attn_blk_k`), and the `attention_mq256` / `attention_mq256_prefill` wrappers.
+  `attention_mq256_prefill_bidir` stays flat-only (embedders only).
+- `qwen35.cu` / `qwen35_kernels.cuh` — `cache_write_multi_k` + wrapper (per-token page base; rejects a ring
+  with pages; the flat path is byte-identical).
+- `kv_dense.cpp` (`KvFormat::write_and_attend`, the BF16 reference format) — passes the `KvStep` page fields
+  to the writer and to all three attention call shapes (tree/chain `par`, prefill chunk, the off-8 loop).
+- `qwen35_forward.cpp` (`step()`) — the single-token decode passes `key_cache[attn_i].pages` /
+  `value_cache[attn_i].pages` / the pool page size to `cache_write` and `attention_decode`; a defensive
+  throw in the ungated dim-128 branch (which stays flat-only).
+- `qwen35_load.cpp` (`alloc_seq_state` + `qsa_setup`) — the paged throw becomes the guard block:
+  - `--kv-host > 0` with paged -> throw (host pages are not wired to the kernels yet).
+  - paged + a compressed KV format -> throw "paged attention reads BF16 KV only so far" (lifted increment
+    by increment: self-contained formats in C, `q8k-turbo3v` in D).
+  - paged + head_dim != 256 -> throw (only the 256-dim kernels got paged branches).
+  - `--kv-compact` is forced off with a warning (TqCache compaction is flat-only).
+  - QSA is forced off through the existing `why` chain ("a paged KV store (flat KV only so far)").
+  - Tree verify (drafter trees) -> throw if the store is not flat.
+  MTP chains are unaffected: the MTP layer KV is flat buffers (pages null), and the target's chain verify
+  uses the two-part `attn_mq_k` (blk = 1) + `attn_blk_k`, both paged.
 
 | # | content | verified |
 |---|---|---|
 | A | plumbing above; flat untouched | host build + flat ctest; `--kv-store paged` fails with the "not wired yet" error, not a crash |
-| B | BF16 paged kernels + writers; lift the throw (with `kv_host == 0` guard, `kv_cmp` forced off); `qwen35_paged` test | host: flat ctest (regression) + `qwen35_paged` (paged == flat tokens) |
+| B | the kernels, writers and guards above; `qwen35_paged` test | implemented — host: flat ctest (regression) + `qwen35_paged` (paged == flat tokens) + paged tqserve start |
 | C | self-contained compressed formats (t4k / t4kv / tq3 / tq2): reader + writer paged addressing | host: `qwen35_paged` with `TQLLM_KV=tq3` (and friends) |
 | D | `q8k-turbo3v`: interleaved paged row (data + scales), writer and reader together | host: `qwen35_paged` with `TQLLM_KV=q8k-turbo3v` |
 
@@ -99,11 +132,19 @@ state export/import on paged (skips layers with null `p` — document or fix lat
 
 ## Test plan
 
-`tests/qwen35_paged.cpp` (registered beside the other qwen35 tests; name must not collide with existing ctest
-names): model-level test like `state_roundtrip` (`TQLLM_TEST_MODEL`, skip with exit 77 without the model).
-One model, two engines over the same prompt: `opt.kv_store = "flat"` vs `"paged"`, `opt.kv = "bf16"`,
-`opt.kv_host = 0`, small `context` (~1024 = 4 pages) with a prompt > 256 tokens so page boundaries are crossed.
-Greedy decode both; the token lists must be identical. Variants for increments C/D select the KV format.
+`tests/qwen35_paged.cpp` (written; registered in `CMakeLists.txt` beside the qwen35 tests, `SKIP_RETURN_CODE
+77`, no existing ctest name touched): model-level test like `state_roundtrip` (`TQLLM_TEST_MODEL`, skip with
+exit 77 without the model). Two engines over the same > 256-token prompt (60-note pattern):
+`opt.kv_store = "flat"` vs `"paged"`, `opt.kv = "bf16"` (pinned: paged reads BF16 only in Phase 1, and the
+comparison must share the format), `opt.kv_host = 0`, context 1024 (= 4 pages of 256), 48 greedy tokens
+via `select_slot(0)` + the `spec_begin` / `spec_advance` / `spec_finish` loop. The token lists must be
+identical. Variants for increments C/D select the KV format.
+
+Coverage note: the 0.8B Q8_0 test model's weights are not TQ3_4S / BF16, so `step()` routes to
+`verify(1) + commit(1)` — the test exercises the fab prefill, `attn_mq_k` (blk = 1, chain2 two-part) +
+`attn_blk_k` and the paged `cache_write_multi`, not the direct-decode `attn_split_k`. The paged decode path
+is compile-checked in Phase 1; exercising it needs a TQ3_4S / BF16-weights model (e.g. the 27B-TQ on the
+host), a follow-up.
 
 The 0.8B model is gated, head_dim 256: decode uses `attention_decode` / `attn_split_k` (not the ungated
 dim-128 `attention_gen128`), so `attention_gen128` stays flat-only in Phase 1.
@@ -113,11 +154,21 @@ dim-128 `attention_gen128`), so `attention_gen128` stays flat-only in Phase 1.
 The sandbox has no `nvcc` / GPU: the qwen35 engine and all kernels compile only with `TQLLM_CUDA=ON`, so every
 increment is verified on the GPU host.
 
-- Repo checkout on the host: bind-mounted at `<openchamber bind mount>/` (container path
-  `/home/openchamber/.config/openchamber/`); the host script `kv-unified-host-check.sh` lives there, and the
-  `gguf_split_gdn.py` splitter must sit next to it. SELinux: mount `:z`.
-- The repo `Dockerfile` builds `-DBUILD_TESTING=OFF` and only `tqserve tqtokenize tqfn-pack`; ctest needs a
-  test-enabled build (separate build step / image in the container).
+- The sandbox stages two things in the openchamber bind mount (host: `<openchamber bind mount>/`):
+  `kvunify-src.tar.gz` (the whole tree, no `.git` / `build`) and `kv-unified-build-test.sh`. The user runs the
+  script on the host: `bash kv-unified-build-test.sh` (it defaults `DOCKER=podman`).
+- The script unpacks the tarball to `~/kvunify/src`, builds with the repo's own base image
+  (`nvidia/cuda:13.0.1-devel-ubuntu24.04`, tests enabled, host GPU's compute cap), then runs the qwen35 + kv +
+  layering ctest targets, and with the split Qwen3.5-0.8B model: `state_roundtrip` (flat regression) and
+  `qwen35_paged` (paged == flat tokens, increment B). Last it starts `tqserve --kv-store paged --kv bf16` and
+  waits for the port: tqserve binds its listener only after the model loaded (bind at tqserve.cpp:725, after the
+  load at :477), so a TCP connect — polled with bash `/dev/tcp`, the image has no curl/python3 — means the paged
+  engine came up; on failure the script dumps the server log. The build dir persists at `~/kvunify/build`, so the
+  next round-trip is an incremental rebuild.
+- The model pipeline mirrors `kv-unified-host-check.sh`: download (sha256) + `gguf_split_gdn.py`, cached in
+  `~/models-qwen08b`. SELinux: all host mounts use `:z`.
+- The repo `Dockerfile` builds `-DBUILD_TESTING=OFF` and only `tqserve tqtokenize tqfn-pack` — irrelevant here;
+  the build script drives cmake directly.
 - Baseline (verified on the host, engine 1.8.4): fit "1 slot x 32768, KV cache q4/tcq2 (asked bf16), prefill
   -ub 512, FP16 weight blocks", ~606 tok/s prefill, ~437 tok/s decode, `--embed-host on --head-host on`.
   Any regression in the flat path shows up there first.

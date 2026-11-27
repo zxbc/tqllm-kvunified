@@ -93,15 +93,19 @@ uint32_t Qwen35Engine::step(uint32_t id, uint32_t pos, bool sample, float * capt
             tqllm_cuda::rms_f(k, hd, L.k_norm, k, hd, hd, kvh, cfg.eps, stream);
             tqllm_cuda::rope_partial(q, nh, hd, int(cfg.rot_dim), int(pos), cfg.theta, stream);
             tqllm_cuda::rope_partial(k, kvh, hd, int(cfg.rot_dim), int(pos), cfg.theta, stream);
-            tqllm_cuda::cache_write(k, v, kc, vc, int(pos), kvh, hd, stream);
+            tqllm_cuda::cache_write(k, v, kc, vc, int(pos), kvh, hd, stream, key_cache[attn_i].pages,
+                                    value_cache[attn_i].pages, kv_pool->geometry().page);
             if (!cfg.gated_attention) {
+                if (key_cache[attn_i].pages)
+                    throw std::runtime_error("paged KV: 128-dimensional attention is flat-only so far");
                 h_pos[0] = int(pos); h_pos[1] = int(pos) + 1;
                 ck(cudaMemcpyAsync(v_pos.p, h_pos, 2 * sizeof(int), cudaMemcpyHostToDevice, stream));
                 tqllm_cuda::attention_gen128(q, kc, vc, o, part.as<float>(), v_pos.as<int>(), 1, int(context_), nh, kvh,
                                             1.f / std::sqrt(float(hd)), true, 0, stream);
             } else {
             tqllm_cuda::attention_decode(q, kc, vc, o, part.as<float>(), int(pos + 1), nh, kvh, hd,
-                                         1.f / std::sqrt(float(hd)), stream);
+                                         1.f / std::sqrt(float(hd)), stream, key_cache[attn_i].pages,
+                                         value_cache[attn_i].pages, kv_pool->geometry().page);
             }
             if (cfg.gated_attention) tqllm_cuda::sigmoid_gate(o, qg, nh, hd, stream);
             prep(o, nh * hd);
