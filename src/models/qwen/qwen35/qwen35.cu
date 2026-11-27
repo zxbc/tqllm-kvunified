@@ -997,7 +997,8 @@ void cache_write_multi_q8_turbo3v(const __nv_bfloat16 * k0, const __nv_bfloat16 
     if (dim % 128) throw std::invalid_argument("cache_write_multi_q8_turbo3v: dim must be divisible by 128");
     cache_write_multi_q8_k<false><<<dim3(kvheads, n), dim, 0, s>>>(k0, nullptr, ts, kc, nullptr, ksc, nullptr, dpos0,
                                                                    kvheads, dim);
-    cache_write_multi_turbo3_v_k<<<dim3(kvheads * (dim / 128), n), 128, 0, s>>>(v0, ts, vc, dpos0, kvheads, dim);
+    cache_write_multi_turbo3_v_k<<<dim3(kvheads * (dim / 128), n), 128, 0, s>>>(v0, ts, vc, dpos0, kvheads, dim,
+                                                                                nullptr, 0);  // flat-only (increment D)
 }
 
 void cache_write_multi_t4k_turbo3v(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Turbo4K256 * kc,

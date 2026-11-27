@@ -1863,8 +1863,7 @@ void attention_kv_split(KvCodec kcodec, KvCodec vcodec, const __nv_bfloat16 * q,
                         __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int h, int kh, float scale, int nsplit,
                         cudaStream_t s, const int * par, const int * dep, const KvCompactSeg * cs, const int32_t * qsa_sel,
                         int qsa_from, bool qsa_mixed, size_t part_cap,
-                        const int64_t * kpg = nullptr, const int64_t * vpg = nullptr,
-                        int64_t kv_page = 0) {
+                        const int64_t * kpg, const int64_t * vpg, int64_t kv_page) {
     auto with_v = [&](auto kt) {
         using KC = decltype(kt);
         switch (vcodec) {
