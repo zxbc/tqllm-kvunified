@@ -5,15 +5,18 @@ Work log for the branch-sharing KV cache port: Phase 0 (refcounted pool pages + 
 Companion to the design doc in `archive/` (do not reference its file name from build/source files;
 `test_archive_not_referenced` fails on such references).
 
-Status: 2026-11-27 — **Phase 0 COMPLETE** (refcounted pages + `fork_from` in `src/kv`; verified
-in the sandbox, full CI-equivalent CPU ctest green) and **Phase 1 COMPLETE.** All four increments
-VERIFIED on the host. Round-trip 10: build PASS, no-model ctest 11/11, `state_roundtrip` PASS,
-`qwen35_paged` PASS for **all nine formats** (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v,
-q8/tcq2, tcq3/tcq2, q8k-turbo3v), paged tqserve starts. Every registered KV format now runs paged, byte-identical to flat. Follow-ups (outside Phase 1):
-exercise the paged decode path `attn_split_k` on a TQ3_4S / BF16-weights model (e.g. the 27B on the
-host — the 0.8B test model routes through verify+commit, so `attn_split_k` is compile-checked only;
-prepared 2026-11-28, "the 27B decode-path run" below), and
-state export/import on paged (it skips layers with null `p`).
+Status: 2026-11-28 — **Phase 2 (fork at the kept-turn boundary) implemented, pending
+host verification** (sandbox CPU build + ctest green; the qwen35 engine compiles only with
+`TQLLM_CUDA=ON`, so the fork path itself is verified by the host round-trip). Phase 0
+(refcounted pages + `fork_from` in `src/kv`; verified in the sandbox) and **Phase 1
+COMPLETE.** All four increments VERIFIED on the host. Round-trip 10: build PASS, no-model
+ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS for **all nine formats** (bf16,
+tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2, q8k-turbo3v), paged
+tqserve starts. Every registered KV format now runs paged, byte-identical to flat.
+Follow-ups (outside Phase 1): exercise the paged decode path `attn_split_k` on a TQ3_4S /
+BF16-weights model (e.g. the 27B on the host — the 0.8B test model routes through
+verify+commit, so `attn_split_k` is compile-checked only; prepared 2026-11-28, "the 27B
+decode-path run" below), and state export/import on paged (it skips layers with null `p`).
 
 ## The 27B decode-path run (done 2026-11-28, host-verified)
 
@@ -168,6 +171,77 @@ Host-verified (closeout run): `state_roundtrip` on TQ_L 27B, flat and paged — 
 state 906 positions / 203.438 MB (identical blob size across stores: the layout is
 store-agnostic), slot 1 reused 906 of 979 prompt tokens, turn 2 **identical** to slot 0's.
 Paged conversation state now round-trips end to end.
+
+## Phase 2 — fork at the kept-turn boundary (implemented 2026-11-28, pending host verification)
+
+`Engine::fork_state(parent_slot, branch_slot, pos)` — fork a conversation from the parent slot into an
+idle branch slot at a kept-turn boundary: the branch shares the parent's KV pages (Phase 0 `fork_from`)
+and takes the parent's recurrent state at the kept position, so the branch's request resumes there and
+prefills only its own suffix. New virtual on the engine interface with a default "not supported" throw
+(`engine.hpp`), forwarded by the public `Model::fork_state` (`model.hpp` / `model.cpp`), implemented in
+qwen35 on top of the existing prompt-cache park machinery (`pc_copy` / the `pc_*` kept states).
+
+### The fork procedure (`qwen35_forward.cpp`)
+
+All checks that can fail run before anything is mutated; a failed fork unprotects the parent and leaves
+both slots as found (the branch's fresh store is the one thing replaced either way, it was idle):
+
+1. Slot ranges, parent != branch, `pos > 0` — with `pc_snap == 0` the `pc_host` buffer is stale, so the
+   kept-position check must not read it; a zero fork is refused outright.
+2. Parent: paged store (`kv_seq->page() >= context_` throws), and `pos` must be exactly one of the
+   parent's kept positions (`pc_snap` / `pc_sys` / `pc_anchor`) — the only positions whose recurrent
+   state has a host copy. The throw names the kept positions.
+3. Branch: `gen.done` (no running request).
+4. `kv_seq.reset()` on the branch — its fresh store's pages go back to the pool. The pool is sized
+   exactly `nslots x npl` pages, all taken at load, so the fork must reuse the idle slot's pages;
+   without this a fork could never allocate.
+5. `parent.protect(true)` (Phase 0: shared pages are eviction-/offload-immune), then `fork_from` +
+   `reserve` on a new store of the same pool; each failure: `protect(false)` + throw.
+6. `kv_seq = std::move(forked)`, then `fill_kv_pages()` (the page-table fill extracted from
+   `alloc_seq_state` — single source of truth, called at load and after the fork) so the kernels read
+   the branch's pages through its own table (aliased ids, not the parent's layout).
+7. `pc_copy_dir(*src, false)` — `pc_copy` refactored into a direction-generic layer loop plus a thin
+   `pc_copy`; this call takes the parent's recurrent host buffer (conv/SSM state at `pos`) H2D into the
+   branch slot's buffers.
+8. Branch bookkeeping: `pc_live = false`, exactly one of `pc_snap` / `pc_sys` / `pc_anchor` set to `pos`
+   (whichever buffer held it), `pc_seq = seq` (the parent's sequence, captured before the slot swap —
+   the `KvStore &` parent reference survives it: `select_slot` swaps the unique_ptr, the object lives on
+   in the park), and `pc_conv = ++conv_clock` — **not 0**: `kept_blob` (the park path) returns nullptr
+   without a non-zero conv id, so a forked branch with `pc_conv == 0` could never park its state.
+   Finally `pc_copy(true, which)` gives the branch its own host copy of the recurrent state.
+
+The parent is untouched: its pages only gain a refcount (a ref > 1 page is immutable — the branch's
+prefill writes start at `pos`, on the branch's private partial page and beyond), its recurrent buffers
+are read (H2D), and its `pc_*` is unchanged.
+
+### The test: `tests/qwen35_fork.cpp` (ctest `qwen35_fork`)
+
+Registered beside `qwen35_paged` (`SKIP_RETURN_CODE 77`, no model = skip). 3 slots, context 2048,
+bf16 KV, paged store, `ubatch = 384` (pins the prefill chunk: `NPF = max(NVER, ubatch)`),
+`TQLLM_DEBUG=prefill_path:old` (the standing free-memory-wedge pin), 40-note prompt (~600 tokens,
+`TQLLM_FORK_NOTES`), `snap = (P - 64) / 384 * 384` (mirrors `kept_state_at`, asserted `snap >= 384`
+and `P - snap >= 128`).
+
+1. **Parent run** (slot 0, prompt A). `TQLLM_KV_DUMP=dumpP` set **around this run only** — the hook is
+   read on every prefill, so the dump catches the parent's cache with no branch activity yet.
+2. Fork refused at a non-kept position (`snap + 7` throws `invalid_argument`, branch untouched).
+3. `fork_state(0, 1, snap)`.
+4. **Branch run** (slot 1, prompt A): resumes at `snap`, prefills only `[snap, P)`, output must equal
+   the parent's run 1 (the recurrent state at the fork equals the linear run's state there; the shared
+   KV rows read back identical).
+5. **Branch run** (slot 1, `A2` = shared prefix through `snap` + a different question): must equal a
+   **cold** prefill of `A2` in the untouched slot 2 — the branch is healthy and correct on its own tokens.
+6. **Parent run** (slot 0, prompt A): same 384-grid chunk boundaries and same tokens as run 1, so it
+   rewrites `[0, snap)` and `[snap, P)` byte-identically; `[P, ctx)` is never written in either dump.
+   `TQLLM_KV_DUMP=dumpQ` set around this run only.
+7. **Parent run** (slot 0, prompt A, again): the parent is still healthy.
+
+Asserts: parent runs 1 = 6 = 7 token-wise; the dumps are **byte-identical** — the direct corruption
+check: any branch write into the shared `[0, snap)` pages would show up here (a design where both
+dumps postdate the fork could not detect it, since branch and parent rewrite `[0, snap)` identically).
+
+Status: sandbox CPU build + ctest green (the fork itself is CUDA-only — the qwen35 engine compiles
+with `TQLLM_CUDA=ON` only, so the host round-trip below is the verification of the fork path).
 
 ## Scope (design doc, Phase 1)
 
