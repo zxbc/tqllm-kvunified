@@ -230,6 +230,37 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
         if (k != images.size()) throw std::runtime_error("image placeholders out of order or beyond the prompt");
         rdelta = int(P) - p;
     }
+    // an evicted slot's store came back empty: its pages went to the pool, take them back before anything touches the cache
+    if (kv_seq && kv_seq->page() < context_ && kv_seq->pages() == 0) {
+        if (!kv_seq->reserve(context_)) throw std::runtime_error("out of memory: no pool page for the slot's store");
+        fill_kv_pages();
+    }
+    // shared pages from a fork: a request that overwrites them would corrupt the parent's cache, so the pages the
+    // write touches are made private first (a page the write starts in keeps its first rows). The pool is exactly the
+    // slots' pages and the fork gave the branch none of its own, so a page is always free; an idle victim's
+    // conversation moves to the park if ever it is not.
+    if (pc_on && images.empty() && kv_seq && kv_seq->page() < context_ && kv_seq->shared_upto() > 0) {
+        const uint32_t own = pc_shared(pc_seq, pc_live && !opt.exact, pc_snap, pc_sys, pc_anchor, prompt);
+        uint64_t conv = 0;
+        const uint32_t in_park = park_best(prompt, &conv);
+        const uint32_t write0 = (conv && in_park > own) ? 0 : own;  // a park restore rewrites the cache from 0
+        if (write0 < uint32_t(kv_seq->shared_upto())) {
+            const auto detach = [&] { return kv_seq->detach_shared(int64_t(write0)); };
+            if (!detach()) {  // pool pressure: an idle conversation leaves the pool, its state to the park
+                const int me = active;
+                for (int s = 0; s < nslots && !detach(); ++s) {
+                    if (s == me || !parked[size_t(s)].gen.done) continue;
+                    if (parked[size_t(s)].kv_seq && parked[size_t(s)].kv_seq->is_protected()) continue;  // a fork parent never
+                    select_slot(s);
+                    evict_active_slot();
+                    select_slot(me);
+                }
+            }
+            if (!detach()) throw std::runtime_error("out of memory: no pool page for the fork's private pages and no idle conversation to evict");
+            fill_kv_pages();  // the kernels read the slot's pages through its table
+            if (kv_seq->shared_upto() == 0) kv_seq->protect(false);  // nothing shared left: the slot can be evicted again
+        }
+    }
     // prompt reuse: positions [0, P0) are already cached; a boundary at snap keeps the state for the next request
     if (pc_on && images.empty()) park_swap(prompt);
     const uint32_t P0 = pc_on && images.empty() ? pc_match(prompt) : 0;
@@ -389,6 +420,7 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
     if (dfl_on && tree_mode && !opt.lookup) gen.copy.append(prompt.data(), prompt.size());
     gen.P = P;
     gen.count = count;
+    last_reused = P0;  // survives the request (gen is reset on finish); prefill_reused reports it
     gen.D = D;
     gen.native_mtp = use_mtp;
     if (use_mtp && count > 1 && next != stop_) gen.mtp_draft.assign(1, first_draft);

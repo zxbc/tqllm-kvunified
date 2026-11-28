@@ -88,6 +88,14 @@ public:
     // (Engine::fork_state): the branch shares the parent's KV pages and takes its recurrent state, so its first
     // request prefills only its own suffix past `pos`
     void fork_state(int parent_slot, int branch_slot, uint32_t pos);
+    // The longest kept position of slot `slot`'s conversation that is a prefix of `prompt` (0: none, or not forkable):
+    // a new request can fork into a free slot from `slot` at that position (Engine::fork_pos)
+    uint32_t fork_pos(int slot, const std::vector<uint32_t> & prompt) const;
+    // Prompt tokens the slot's last prefill reused from its kept state (0: none yet, or unsupported)
+    uint32_t prefill_reused(int slot) const;
+    // Evict the idle slot's conversation from the KV pool: its kept state goes to the engine's park and a later request
+    // for it resumes from there (Engine::evict_slot)
+    void evict_slot(int slot);
     // while idle: prefill what the slot's next prompt is expected to begin with (Engine::prefill_ahead); true: prefilled
     bool prefill_ahead(int slot, const std::vector<uint32_t> & prefix);
     // Drafter target features [P][nf * hidden] (BF16 bits) of every position of `tokens` (prefilled from 0); returns nf.

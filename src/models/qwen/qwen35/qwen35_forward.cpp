@@ -541,6 +541,7 @@ void Qwen35Engine::swap_seq(SeqState & s) {
     std::swap(samp, s.samp);
     std::swap(rng, s.rng);
     std::swap(gen, s.gen);
+    std::swap(last_reused, s.last_reused);
     std::swap(pc_live, s.pc_live);
     std::swap(pc_snap, s.pc_snap);
     std::swap(pc_seq, s.pc_seq);
@@ -2128,9 +2129,9 @@ std::string Qwen35Engine::import_state(int slot, const StateBlob & blob) {
 // store takes the parent's pages [0, pos) by aliasing (the partial page holding pos as one private copy), and the
 // recurrent state at pos is the parent's kept host copy, so the branch's first request resumes at pos through the
 // normal pc_match and prefills only its own suffix. No KV of the shared prefix is re-copied and the parent's pages
-// are never touched (a page with a second owner is immutable). All checks that can fail run before anything is
-// mutated; a failed fork unprotects the parent and leaves both slots as it found them (except the branch's fresh
-// store, which the fork replaces either way).
+// are never touched (a page with a second owner is immutable). The branch's own kept state parks first (a park with
+// no room refuses the fork: the fallback prefill parks it itself); a fork that fails after the reset rebuilds the
+// branch's store from the pool, so the fallback prefill runs on a healthy slot.
 void Qwen35Engine::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
     if (parent_slot < 0 || parent_slot >= nslots || branch_slot < 0 || branch_slot >= nslots)
         throw std::out_of_range("fork_state: slot out of range");
@@ -2154,21 +2155,42 @@ void Qwen35Engine::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
     const std::vector<uint32_t> seq = pc_seq;
     select_slot(branch_slot);
     if (!gen.done) throw std::runtime_error("fork_state: the branch slot has a running request");
+    // the branch's own kept state goes to the park first (the fork replaces its store); a park with no room refuses
+    // the fork, so the fallback prefill can park the state itself
+    if (pc_conv) {
+        if (pc_snap) {
+            auto b = kept_blob(true);
+            if (b) {
+                const std::shared_ptr<void> state = b->parts[1].data;  // kept: a state the park cannot take stays with the slot
+                const auto put = park_ ? park_->put(std::move(*b)) : ConversationStateStore::Put::Refused;
+                if (put == ConversationStateStore::Put::NoRoom || put == ConversationStateStore::Put::Refused) {
+                    auto * own = std::get_deleter<ParkOwn>(state);
+                    pc_host.reset(own->buf); own->buf = nullptr;
+                    throw std::runtime_error("fork_state: no room in the park for the branch's kept state");
+                }
+            }
+        }
+        pc_drop();  // the store is about to go: the message state parks, the rest (system / anchor) dies with it
+        pc_conv = 0;
+    }
     // the branch's fresh store gives its pages back to the pool first: the pool is sized for the slots
     // (nslots x the context), so the fork reuses the idle slot's pages instead of growing the pool
     kv_seq.reset();
     parent.protect(true);  // its pages are shared from here on: an offload would lose the branch's rows
     auto forked = kv_store_policy(opt.kv_store)->make(*kv_pool, context_);
-    if (!forked->fork_from(parent, pos)) {
+    if (!forked->fork_from(parent, pos) || !forked->reserve(context_)) {
         parent.protect(false);
-        throw std::runtime_error("fork_state: no free pool page for the fork (the partial page holding " + std::to_string(pos) + ")");
-    }
-    if (!forked->reserve(context_)) {
-        parent.protect(false);
-        throw std::runtime_error("fork_state: out of memory reserving the branch's pages");
+        forked.reset();
+        auto fresh = kv_store_policy(opt.kv_store)->make(*kv_pool, context_);
+        if (!fresh->reserve(context_)) throw std::runtime_error("fork_state: out of memory rebuilding the branch's store");
+        kv_seq = std::move(fresh);
+        fill_kv_pages();
+        throw std::runtime_error("fork_state: the fork is refused (a parent page left the device, or no free pool page for the partial page holding " +
+                                    std::to_string(pos) + ")");
     }
     kv_seq = std::move(forked);
     fill_kv_pages();  // the kernels read the branch's pages through its own table (aliased ids, not the parent's layout)
+    parent.note_shared((pos / parent.page()) * parent.page());  // the parent's pages [0, pos) have a second owner now
     // the recurrent state at pos, host -> device, into the branch's buffers (pc_copy(false) re-aimed at the fork)
     pc_copy_dir(*src, false);
     // the branch keeps the state as its own kept state at pos, so its first request resumes there and the state
@@ -2181,6 +2203,71 @@ void Qwen35Engine::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
     else if (which == pc_turn) pc_anchor = pos;
     else pc_snap = pos;
     pc_copy(true, which);
+}
+
+// The longest kept position of the slot's conversation that is a prefix of `prompt` (fork_state's `pos`): the kept
+// state there must have its host copy, and the slot must be idle (a fork aliases its pages, a running one writes them)
+// on a paged store. A prompt that matches the stored conversation up to the shorter of the two is that conversation
+// itself (a rerun of an earlier prompt, or the next turn past the stored reply) and takes the slot in place: only a
+// prompt that diverges from the stored conversation forks.
+uint32_t Qwen35Engine::fork_pos(int s, const std::vector<uint32_t> & prompt) const {
+    if (!pc_on || s < 0 || s >= nslots) return 0;
+    const bool live = s == active;
+    const auto & q = parked[size_t(s)];
+    const std::vector<uint32_t> & seq = live ? pc_seq : q.pc_seq;
+    const uint32_t snap = live ? pc_snap : q.pc_snap;
+    const uint32_t sys = live ? pc_sys : q.pc_sys;
+    const uint32_t anchor = live ? pc_anchor : q.pc_anchor;
+    const HostBuf * hs = live ? pc_host.get() : q.pc_host.get();
+    const HostBuf * hsys = live ? pc_sys_host.get() : q.pc_sys_host.get();
+    const HostBuf * ha = live ? pc_anchor_host.get() : q.pc_anchor_host.get();
+    if (seq.empty()) return 0;
+    const size_t match = std::min(seq.size(), prompt.size());
+    if (match && std::equal(seq.begin(), seq.begin() + match, prompt.begin())) return 0;  // its own conversation (rerun or next turn)
+    auto fits = [&](uint32_t n, const HostBuf * host) {
+        return host && n > 0 && n < uint32_t(prompt.size()) && n <= seq.size() &&
+               std::equal(seq.begin(), seq.begin() + n, prompt.begin());
+    };
+    uint32_t best = 0;
+    if (fits(snap, hs)) best = snap;
+    if (sys > best && fits(sys, hsys)) best = sys;
+    if (anchor > best && fits(anchor, ha)) best = anchor;
+    if (!best) return 0;
+    if (live ? !gen.done : !q.gen.done) return 0;  // a running conversation still writes its pages
+    const KvStore * st = live ? kv_seq.get() : q.kv_seq.get();
+    if (!st || st->page() >= context_) return 0;  // a flat store shares nothing
+    return best;
+}
+
+uint32_t Qwen35Engine::prefill_reused(int s) const {
+    if (s < 0 || s >= nslots) return 0;
+    return s == active ? last_reused : parked[size_t(s)].last_reused;
+}
+
+// Evict the idle slot's conversation from the KV pool: the kept state goes to the park (a later request for the
+// conversation resumes from there) and the slot's pages go back to the pool. The slot is left with an empty store,
+// whose pages its next request takes back (dflash_begin). A protected store (a fork parent) is never evicted.
+void Qwen35Engine::evict_slot(int s) {
+    if (s < 0 || s >= nslots) throw std::out_of_range("evict_slot: slot out of range");
+    if ((s == active && !gen.done) || (s != active && !parked[size_t(s)].gen.done))
+        throw std::runtime_error("evict_slot: a request is running in the slot");
+    const KvStore * st = s == active ? kv_seq.get() : parked[size_t(s)].kv_seq.get();
+    if (st && st->is_protected()) throw std::runtime_error("evict_slot: the slot's store is protected (a fork parent)");
+    if (!st || st->page() >= context_) throw std::runtime_error("evict_slot: a flat store has no pool pages to give back");
+    select_slot(s);
+    evict_active_slot();
+}
+
+void Qwen35Engine::evict_active_slot() {
+    if (!gen.done) throw std::runtime_error("evict: a request is running in the slot");
+    park_out();  // the kept state to the park (a park with no room keeps it with the slot)
+    if (pc_conv || pc_snap || pc_sys || pc_anchor) { pc_drop(); pc_conv = 0; }  // a state the park could not take dies with the store
+    kv_seq.reset();  // the pages go back to the pool
+    kv_seq = kv_store_policy(opt.kv_store)->make(*kv_pool, context_);  // empty store; the next request takes the pages back
+    kv_pages = Buf();
+    kv_table_h.clear();
+    for (auto & k : key_cache) k.pages = nullptr;
+    for (auto & v : value_cache) v.pages = nullptr;
 }
 
 // another box's request for the kept state that serves `prompt` best: a slot's (its snapshot, not a live state: a fetched

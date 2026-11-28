@@ -193,6 +193,8 @@ static void test_mark_and_reserve() {
 }
 
 static void test_fork_host_pages() {
+    // Whole pages a fork would alias must be on the device (attention reads device pages; the page table of a paged
+    // store holds no host page): a fork whose whole pages reach a host page is refused, the branch left empty.
     FakeMemory mem(size_t(1) << 26, size_t(1) << 26);
     const auto * pol = kv_store_policy("tiered");
     const int64_t pg = kPg;
@@ -207,26 +209,18 @@ static void test_fork_host_pages() {
     parent->truncate(7 * pg);  // give the branches room for their private pages
     CHECK(pool.free_pages(KvTier::device) == 3, "the rollback frees device pages");
     auto c = pol->make(pool, kCtx);
-    CHECK(c->fork_from(*parent, 300), "a fork past the first host page");
-    CHECK(c->pages() == 2 && c->reserved() == 300, "a shared host page and a private partial page");
-    CHECK(c->tier(0) == KvTier::host && c->device_table()[0] == -1, "the shared page is off the device");
-    CHECK(c->row(0, true, 10) == nullptr, "a shared host row has no device address");
-    for (int64_t pos = 256; pos < 300; pos += 7)
-        CHECK(same(*c, pos, uint8_t(pos % 233 + 1)), "the partial page was copied out of host memory (pos %lld)", (long long)pos);
+    CHECK(!c->fork_from(*parent, 300), "a fork past a host page is refused");
+    CHECK(c->pages() == 0 && c->reserved() == 0, "…and leaves the branch empty");
+    CHECK(pool.ref(KvTier::device, parent->device_table()[2]) == 1, "…and aliases nothing");
+    // The partial page is a private copy, so it may come from host memory: no whole page is shared when the fork
+    // point sits inside the first (offloaded) page.
     auto b = pol->make(pool, kCtx);
-    CHECK(b->fork_from(*parent, 100), "a fork inside the other host page");
+    CHECK(b->fork_from(*parent, 100), "a fork inside the first host page copies it");
     CHECK(b->pages() == 1 && b->reserved() == 100, "one private page holds the prefix");
+    CHECK(b->row(0, true, 50) != nullptr, "…on the device");
     for (int64_t pos = 0; pos < 100; pos += 7)
         CHECK(same(*b, pos, uint8_t(pos % 233 + 1)), "the prefix matches the parent's host page (pos %lld)", (long long)pos);
-    CHECK(c->restore(0), "the branch restores its copy of the shared host page");
-    CHECK(c->tier(0) == KvTier::device, "…and it is on the device");
-    for (int64_t pos = 0; pos < 256; pos += 11)
-        CHECK(same(*c, pos, uint8_t(pos % 233 + 1)), "the restored shared page reads identically (pos %lld)", (long long)pos);
-    CHECK(parent->restore(0), "the parent restores the same page for itself");
-    for (int64_t pos = 0; pos < 256; pos += 13)
-        CHECK(same(*parent, pos, uint8_t(pos % 233 + 1)), "the parent's copy is intact after the branch's restore (pos %lld)",
-              (long long)pos);
-    CHECK(pool.free_pages(KvTier::host) == 6, "every host move took exactly one host page");
+    CHECK(parent->tier(0) == KvTier::host, "the parent's page stays where it was");
 }
 
 static void test_destruction_order() {
@@ -312,6 +306,96 @@ static void test_eviction_and_protect() {
     CHECK(a->is_protected() == false && b->is_protected() == false, "protection is explicit");
 }
 
+static void test_detach() {
+    const auto * pol = kv_store_policy("paged");
+    // a new conversation on the branch (write from 0): the shared pages go private, the parent's are untouched
+    {
+        FakeMemory mem(size_t(1) << 26, 0);
+        KvPool pool(mem, geom(), 16, 0);
+        auto parent = pol->make(pool, kCtx);
+        CHECK(parent->reserve(600), "the parent has three pages");
+        for (int64_t pos = 0; pos < 600; ++pos) fill(*parent, pos, uint8_t(pos % 200 + 1));
+        const int32_t p0 = parent->device_table()[0];
+        auto branch = pol->make(pool, kCtx);
+        CHECK(branch->fork_from(*parent, 400), "fork mid-page");
+        CHECK(branch->shared_upto() == kPg, "the shared region is the whole page below the fork point");
+        CHECK(branch->detach_shared(0), "the detach takes the pool's free pages");
+        CHECK(branch->shared_upto() == 0, "nothing is shared after the detach");
+        CHECK(pool.ref(KvTier::device, p0) == 1, "the parent's page is back to one owner");
+        CHECK(branch->device_table()[0] != p0, "the branch took its own page for the prefix");
+        for (int64_t pos = 0; pos < 600; pos += 9)
+            CHECK(same(*parent, pos, uint8_t(pos % 200 + 1)), "the parent is byte-identical after the branch's detach (pos %lld)",
+                  (long long)pos);
+    }
+    // a resume that starts mid-page (keep inside a shared page): the page's first rows stay, the rest goes private
+    {
+        FakeMemory mem(size_t(1) << 26, 0);
+        KvPool pool(mem, geom(), 16, 0);
+        auto parent = pol->make(pool, kCtx);
+        CHECK(parent->reserve(3 * kPg), "the parent has three pages");
+        for (int64_t pos = 0; pos < 3 * kPg; ++pos) fill(*parent, pos, uint8_t(pos % 211 + 1));
+        auto branch = pol->make(pool, kCtx);
+        CHECK(branch->fork_from(*parent, 512), "a page-aligned fork shares two whole pages");
+        CHECK(branch->shared_upto() == 2 * kPg, "both whole pages are shared");
+        const int32_t p0 = parent->device_table()[0], p1 = parent->device_table()[1];
+        CHECK(branch->detach_shared(300), "detach with the write starting mid second page");
+        CHECK(branch->shared_upto() == kPg, "…the whole page below the write stays the parent's");
+        CHECK(branch->device_table()[0] == p0, "the page below the write stays aliased");
+        CHECK(branch->device_table()[1] != p1, "the page holding the write became private");
+        CHECK(pool.ref(KvTier::device, p0) == 2 && pool.ref(KvTier::device, p1) == 1, "page 0 is shared, page 1 the parent's alone");
+        for (int64_t pos = 0; pos < 300; pos += 7)
+            CHECK(same(*branch, pos, uint8_t(pos % 211 + 1)), "the rows the write keeps are intact (pos %lld)", (long long)pos);
+        for (int64_t pos = 0; pos < 3 * kPg; pos += 11)
+            CHECK(same(*parent, pos, uint8_t(pos % 211 + 1)), "the parent is untouched (pos %lld)", (long long)pos);
+    }
+    // a write that stays above the shared region detaches nothing
+    {
+        FakeMemory mem(size_t(1) << 26, 0);
+        KvPool pool(mem, geom(), 16, 0);
+        auto parent = pol->make(pool, kCtx);
+        CHECK(parent->reserve(3 * kPg), "three pages of parent");
+        auto branch = pol->make(pool, kCtx);
+        CHECK(branch->fork_from(*parent, 2 * kPg), "an aligned fork");
+        const int32_t p0 = parent->device_table()[0];
+        CHECK(branch->detach_shared(2 * kPg), "a write at the shared bound is a no-op");
+        CHECK(branch->shared_upto() == 2 * kPg && branch->device_table()[0] == p0 && branch->device_table()[1] == parent->device_table()[1],
+              "…and the pages are still the parent's");
+    }
+    // a pool with no free page: the detach refuses and leaves the store exactly as it was
+    {
+        FakeMemory mem(size_t(1) << 26, 0);
+        KvPool pool(mem, geom(), 4, 0);
+        auto parent = pol->make(pool, kCtx);
+        CHECK(parent->reserve(3 * kPg), "the parent has three of the four pages");
+        auto branch = pol->make(pool, kCtx);
+        CHECK(branch->fork_from(*parent, 300), "the fork takes the last page");
+        CHECK(pool.free_pages(KvTier::device) == 0, "the pool is full");
+        const int32_t b0 = branch->device_table()[0], b1 = branch->device_table()[1];
+        CHECK(!branch->detach_shared(0), "no free page: the detach refuses");
+        CHECK(branch->shared_upto() == kPg && branch->device_table()[0] == b0 && branch->device_table()[1] == b1,
+              "…and leaves the store unchanged");
+        CHECK(pool.free_pages(KvTier::device) == 0, "…taking nothing");
+    }
+    // two branches of one parent detach independently: each drops its own reference only
+    {
+        FakeMemory mem(size_t(1) << 26, 0);
+        KvPool pool(mem, geom(), 16, 0);
+        auto parent = pol->make(pool, kCtx);
+        CHECK(parent->reserve(2 * kPg), "two pages of parent");
+        for (int64_t pos = 0; pos < 2 * kPg; ++pos) fill(*parent, pos, uint8_t(pos % 191 + 1));
+        const int32_t p0 = parent->device_table()[0];
+        auto b1 = pol->make(pool, kCtx);
+        CHECK(b1->fork_from(*parent, kPg), "first branch");
+        auto b2 = pol->make(pool, kCtx);
+        CHECK(b2->fork_from(*parent, kPg), "second branch, aligned (no partial page)");
+        CHECK(pool.ref(KvTier::device, p0) == 3, "three owners of the page");
+        CHECK(b1->detach_shared(0) && b2->detach_shared(0), "both detach");
+        CHECK(pool.ref(KvTier::device, p0) == 1, "the page is the parent's alone again");
+        for (int64_t pos = 0; pos < 2 * kPg; pos += 13)
+            CHECK(same(*parent, pos, uint8_t(pos % 191 + 1)), "the parent's rows survive both detaches (pos %lld)", (long long)pos);
+    }
+}
+
 static void test_fork_guarded() {
     FakeMemory mem(size_t(1) << 26, 0);
     const auto * paged = kv_store_policy("paged");
@@ -345,6 +429,7 @@ int main() {
     test_fork_host_pages();
     test_destruction_order();
     test_eviction_and_protect();
+    test_detach();
     test_fork_guarded();
     if (fails) std::printf("kv_store_share: %d failure(s)\n", fails);
     else std::printf("kv_store_share: ok\n");

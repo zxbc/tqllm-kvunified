@@ -476,6 +476,14 @@ if(TQLLM_CUDA)
   target_link_libraries(test-qwen35-fork PRIVATE tqllm tqjinja CUDA::cudart)
   add_test(NAME qwen35_fork COMMAND test-qwen35-fork)
   set_tests_properties(qwen35_fork PROPERTIES SKIP_RETURN_CODE 77)
+  # scheduler fork instead of copy (Phase 3): a branch admitted at the parent's kept position leaves the parent's
+  # shared pages untouched, the main chat never re-prefills them, and a pool-evicted conversation resumes from the park
+  add_executable(test-serve-kv-share tests/serve_kv_share.cpp)
+  target_include_directories(test-serve-kv-share PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             ${CMAKE_CURRENT_SOURCE_DIR}/tools/serve)
+  target_link_libraries(test-serve-kv-share PRIVATE tqllm tqjinja CUDA::cudart)
+  add_test(NAME serve_kv_share COMMAND test-serve-kv-share)
+  set_tests_properties(serve_kv_share PROPERTIES SKIP_RETURN_CODE 77)
   # paged KV vs flat KV, direct decode path (Phase 1 follow-up): step() / attn_split_k on TQ3_4S / BF16
   # weights (the spec path never reaches it) — same tokens, plus the paged-vs-flat decode tok/s
   add_executable(test-qwen35-paged-decode tests/qwen35_paged_decode.cpp)

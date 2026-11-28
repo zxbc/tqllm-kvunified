@@ -89,6 +89,9 @@ void Model::release_state(uint64_t conv) { impl_->e->release_state(conv); }
 void Model::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
     impl_->e->fork_state(parent_slot, branch_slot, pos);
 }
+uint32_t Model::fork_pos(int slot, const std::vector<uint32_t> & prompt) const { return impl_->e->fork_pos(slot, prompt); }
+uint32_t Model::prefill_reused(int slot) const { return impl_->e->prefill_reused(slot); }
+void Model::evict_slot(int slot) { impl_->e->evict_slot(slot); }
 bool Model::prefill_ahead(int slot, const std::vector<uint32_t> & prefix) { return impl_->e->prefill_ahead(slot, prefix); }
 int Model::drafter_features(const std::vector<uint32_t> & tokens, std::vector<uint16_t> & feats) {
     return impl_->e->drafter_features(tokens, feats);

@@ -1,4 +1,4 @@
-# KV-unified port — progress (Phase 0: refcounted pages + `fork_from`; Phase 1: paged KV in the qwen35 attention)
+# KV-unified port — progress (Phase 0 refcounted pages + `fork_from`; Phase 1 paged KV in the qwen35 attention; Phase 2 engine fork; Phase 3 scheduler fork)
 
 Work log for the branch-sharing KV cache port: Phase 0 (refcounted pool pages + `fork_from` in
 `src/kv`) and Phase 1 (paged KV reads in the qwen35 attention).
@@ -266,6 +266,135 @@ the dumpP timing (a prefill dump misses the run's own decode of `[P, P+count)` �
 dedicated second parent run instead). The test is now checked in the sandbox with a syntax-only
 `g++ -fsyntax-only` pass over the same include set the CUDA build uses (the public headers are
 backend-neutral and branch on nothing CUDA); the fit interaction is host-verified only.
+
+## Phase 3 — scheduler fork instead of copy (complete 2026-11-28, host-verified)
+
+Admission stops copying: when the request's natural slot holds an **idle** conversation whose kept position
+covers most of the prompt, the request is **forked** into another free slot (Phase 2 `fork_state`) instead of
+overwriting the parent's state — the parent's pages stay in the pool, so its next turn resumes without
+re-prefilling, and the branch re-prefills only its own suffix. The park/`share_kept` path remains the fallback.
+
+### Admission (tools/serve/scheduler.hpp)
+
+- After the usual best-slot scan (free slots only), a fork fires when **two or more** slots are free, the request
+  has no images, and `model_.fork_pos(best, prompt) >= kShareGain` (4096, admission.hpp). The branch is the least
+  recently used of the *other* free slots; `best` is reassigned to it and `reused = fork_at`.
+- `fork_pos` (qwen35) returns the longest kept position that is a prefix of the prompt, and **0 when the prompt is
+  the stored conversation itself** — a prefix of it (a rerun of an earlier prompt) or an extension of it (the next
+  turn past the stored reply; `pc_seq` = prompt + response, appended in `dflash_finish`) — which resumes the slot
+  in place via the normal `pc_match`; only a prompt that **diverges** from the stored conversation forks. (The
+  first draft checked only the extension case, so a same-prompt rerun — prompt a strict prefix of `pc_seq` — forked
+  too, spreading one conversation across slots and clobbering a branch during the host run; the check is now
+  "matches up to the shorter of the two".) Also 0 while the parent's conversation is running (its pages are still
+  written) and for flat stores.
+- **Mid-turn deferral**: if a queued request's prompt has an *active* job's prompt as a prefix (a side request for
+  the same conversation sent before the reply finished), admission defers it (`wait_until_ = finished_ + 1`) —
+  when the turn finishes it resumes in the slot the running one leaves instead of re-prefilling elsewhere.
+- Stale-fork guard: `queue_.front()->fork_from = -1` at the start of each admission pass — an OOM-requeued job
+  must not carry a fork decision past a re-admission (its parent slot may hold a different conversation by then).
+- The fork itself runs in the dispatch loop under `on_engine`: `model_.fork_state(fork_from, s, fork_at)`; on
+  failure the job's `fork_from` resets to -1 (the engine left the slot's store healthy) and the prefill runs from
+  scratch — with the usual `share_kept`/park fallback still attempted (`share_source` is skipped only when a fork
+  was recorded and succeeded).
+- `finish_slot` copies the admission value into `job->result.reused` (new `DecodeResult.reused`, session.hpp), so
+  clients/tests see the fork or prefix resume.
+
+### Engine (qwen35)
+
+- **`fork_pos(slot, prompt)` / `prefill_reused(slot)` / `evict_slot(slot)`** — new virtuals on `Engine`
+  (`engine.hpp`, defaults: 0 / 0 / throw), forwarded by the public `Model` (`model.hpp` / `model.cpp`).
+  `prefill_reused` reads a **persistent per-slot `last_reused`** (live member + `SeqState` member + `swap_seq`
+  swap): the old `Gen.reused` was wiped by the `gen = Gen{}` reset in `dflash_finish`, before the scheduler could
+  read it. `dflash_begin` sets `last_reused = P0`.
+- **`evict_slot(s)` / `evict_active_slot()`**: the idle slot's conversation leaves the pool — kept state to the
+  park (`park_out`), store reset (pages back to the pool), a **fresh empty store** created, and
+  `kv_pages` / `kv_table_h` / `key_cache[].pages` cleared (they point into the freed `kv_pages` buffer). A
+  protected store (a fork parent) is never evicted. `dflash_begin` re-takes an evicted slot's pages lazily
+  (`pages() == 0` → `reserve(context_)` + `fill_kv_pages`).
+- **The detach hook** (`dflash_begin`, before `park_swap`): if the request's write start `write0`
+  (= `own`, or 0 when a park restore rewrites from 0) falls below `shared_upto()`, `detach_shared(write0)` makes
+  the touched shared pages private **before any write** (below `write0` the pages stay the parent's; the page
+  holding `write0` keeps its first rows; above it the pages are fresh). `write0 <= P0` in every pc_match /
+  pc_shared case, so the detach never under-covers. The pool is exactly the slots' pages and the fork gave the
+  branch none of its own, so a page is always free; if it is not, an idle non-protected slot's conversation is
+  evicted to the park (victim loop) and still failing throws the OOM that the existing requeue handles. After a
+  successful detach: `fill_kv_pages()` (the pages changed ids) and `protect(false)` once `shared_upto()` reaches 0
+  (an in-place-overwritten parent slot is evictable again).
+
+### KV store (src/kv/kv_store.{hpp,cpp})
+
+- **`shared_upto()` / `note_shared(upto)` / `detach_shared(keep)`**: the bound of the positions this store shares
+  with fork owners (grows only via `note_shared` on the parent, set once per fork; clamped in `truncate`).
+  `detach_shared(keep)` replaces the shared pages at and above `keep / page` with private copies (the page holding
+  `keep` keeps its first `keep % page` rows), taking every replacement page **first** so a pool that runs out
+  leaves the store exactly as it was.
+- **`fork_from` host-page guard** (replaces the Phase 0 host-aliasing contract): a fork whose whole pages include
+  a host-tier page is refused (store left empty). Rationale: attention reads device pages and the paged engine's
+  pool has **zero** host pages (`KvPool(..., nslots * npl, 0)`; `fill_kv_pages` throws on a non-device page), so a
+  host page could never enter a forked store's page table anyway — the guard makes the store's contract match what
+  the engine can consume and fails the fork cleanly before `fork_state` mutates anything. The **partial** page
+  may still come from host memory (`move_part` / `KvMemory::copy` are direction-agnostic) — the only reachable case
+  is a fork point inside the first (oldest, offloaded) page, where no whole page is shared. `tests/kv_store_share`
+  `test_fork_host_pages` was rewritten to this contract (the old host-aliasing expectations, plus a latent
+  `tier(0)`-on-empty-store crash, are gone); `test_detach` covers the detach matrix (fresh conversation, mid-page
+  keep, write above the region, pool-full refusal, two independent branches).
+
+### The test: `tests/serve_kv_share.cpp` (ctest `serve_kv_share`)
+
+Registered beside `qwen35_fork` (CUDA block, `SKIP_RETURN_CODE 77`). 3 slots, context 8192, paged/bf16,
+`ubatch = 384`, `kTail 64`, page 256, `fit_min_ctx = ctx`, `TQLLM_DEBUG=prefill_path:old,park` (the pins from
+the Phase 1 wedge section). Notes prompts sized so prompt A stays inside the 8192 context with room for the follow-up turn A2 and the
+kept positions clear the 4096 fork gain and each other (`TQLLM_SERVE_NOTES=420` → snap_A ≈ 6.1-7.3 k,
+`TQLLM_SERVE_NOTES_C=300` → snap_C ≈ 4.6-5.8 k; measured on the host tokenizer, ~15.7 tokens per note line —
+the test fails with knob hints if a kept position violates that).
+
+1. **A** (420+ notes, new question) → slot 0, cold (`reused == 0`); **A rerun** → the conversation's own next
+   request: `reused == snap_A` (its `pc_match`), and a `TQLLM_KV_DUMP` run captures the parent's cache **before**
+   any branch (dumpP); the rerun's text must equal the first run's (parent determinism).
+2. **B** (same notes, different question) → admission forks it: the stderr fork line is parsed
+   (`slot 1 forks slot 0's conversation at snap_A`), `reused == snap_A`, and `m.prefill_reused(1) == snap_A`
+   (the engine's per-slot counter). Zero shared positions re-prefilled.
+3. **A again** (dumpQ) → text equals run 1; dumpQ vs dumpP: the first `ceil(snap_A / 256)` pages of each of the
+   `2 × attn_layers` blocks are **byte-identical** (any branch write into the shared region shows up here). The
+   comparison holds whether the A-reruns landed in place or forked — a forked store's first pages are
+   aliased/copied identically and `[snap_A, P)` is rewritten with the same tokens on the same 384-grid.
+4. **A2** (A + the reply + a follow-up) → the main chat's next turn: prompt extends the stored conversation, so
+   it takes slot 0 in place and `reused >= snap_A` (the shared prefix is re-prefilled nowhere).
+5. **C** (distinct records header, new conversation) → an idle slot, cold; then `evict_slot(c_slot)` via
+   `sched.on_engine` (the pool-pressure path, kept state to the park).
+6. **C2** (C + reply + follow-up) → `reused == snap_C` and exactly **one** slot's `prefill_reused` becomes
+   `snap_C` — the resume came from the park (tier 2), not the pool.
+
+Status: CPU cset green in the sandbox (the sandbox never compiles the CUDA targets — `scheduler.hpp`, the qwen35
+engine and `test-serve-kv-share` compile only in the host build; the test is syntax-checked against the same
+include set the CUDA build uses). Host runs of `kv-unified-serve-share.sh` (the Phase 2 script plus
+`serve_admission` in the no-model cset, `test-qwen35-fork` as regression, and `test-serve-kv-share` run directly):
+run 1 (notes 600/400) failed only because 600 notes tokenize to 9455 tokens > the 8192 context — the knobs are
+now 420/300, which fit with room for the follow-up turn. Run 2 (420/300) proved the whole fork path on the GPU:
+the no-model set, `state_roundtrip` (flat+paged), `qwen35_paged`, `test-qwen35-fork`, and the C → evict → park →
+C2 resume all passed, and B forked into slot 1 at exactly A's kept position (zero re-prefilled shared
+positions). It surfaced one engine bug (the `fork_pos` rerun-fork above, fixed) and two test-harness bugs
+(fixed): the dumpP run captured stderr into `errA` but the summary check read `errB`, and the summary read
+wrapped the file in a fresh `ErrCapture`, whose constructor truncates it first — now a plain `ifstream` read.
+Re-run of run 2 pending on those fixes — see below.
+
+Run 3 confirmed the `fork_pos` fix: parent outputs are deterministic across the branch's runs, B forked into
+slot 1 at exactly snap_A (zero re-prefilled shared positions), and the park-resume path holds. Its remaining
+failures were a third harness bug (fixed): `dump_layout`'s backwards scan for the summary's `(` stopped one
+character short (at the space after it), so `sscanf` never matched and the page comparison ran on garbage (and
+"passed" vacuously) — now an `rfind("(")`. Run 3 also showed the admission doing exactly what its max-reuse
+rule says, which the test's story did not anticipate: after B exists, A's rerun scores B's kept position (6528,
+one chunk above A's 6144 — B's prompt is two tokens longer) above A's own, so it **forks B** into a free slot
+(identical text; the shared notes pages carry identical K/V); A2 then forks B again, and C takes slot 1 —
+**overwriting B's fork-parent store**. That is safe by construction: the prefill's detach hook makes the
+touched shared pages private before any write (slot 0's A-conversation pages stay intact), and `park_swap`
+parks B's kept state before the overwrite (B stays resumable from tier 2). The test's assertions hold under all
+of this; its comments now say so, and it gained a `reused >= snap_A` check on the post-branch rerun.
+
+**Run 4: green (2026-11-28).** All of it: the 13-test no-model set, `state_roundtrip` (flat + paged),
+`qwen35_paged`, `test-qwen35-fork` (Phase 2 regression), and `test-serve-kv-share` — `OK`, with the dump
+comparison now executing for real (24 pages of each of 12 blocks, row 1024 bytes, byte-identical). Phase 3
+host-verified.
 
 ## Scope (design doc, Phase 1)
 

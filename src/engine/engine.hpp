@@ -139,6 +139,18 @@ struct Engine {
         (void) parent_slot, (void) branch_slot, (void) pos;
         throw std::runtime_error("this engine does not fork conversation state");
     }
+    // The longest kept position of the conversation of slot `slot` that is a prefix of `prompt` (0: none, or not
+    // forkable): the scheduler forks a new request into a free slot from an idle slot at that position (a fork takes
+    // the slot's pages, so a running one cannot be a parent)
+    virtual uint32_t fork_pos(int slot, const std::vector<uint32_t> & prompt) const { (void) slot, (void) prompt; return 0; }
+    // prompt tokens the slot's last prefill reused from its kept state (0: none yet, or unsupported)
+    virtual uint32_t prefill_reused(int slot) const { (void) slot; return 0; }
+    // Evict the conversation of the idle slot `slot` from the KV pool: its kept state goes to the engine's park (a later
+    // request for it resumes from there) and its pages go back to the pool. Throws when the slot is not evictable.
+    virtual void evict_slot(int slot) {
+        (void) slot;
+        throw std::runtime_error("this engine does not evict pool conversations");
+    }
     virtual const float * logits() const { return nullptr; }  // device, [vocab] FP32, valid after a sampling step
     virtual const float * verify_logits() const { return nullptr; }  // device, [n][vocab] FP32 of the last verify
     virtual void set_full_logits(bool) {}  // verify computes every logit (int8 head) instead of the two-stage top-16

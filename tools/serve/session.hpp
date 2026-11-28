@@ -605,6 +605,7 @@ struct DecodeResult {
     std::string reasoning;  // thinking text (before </think>) when the request thinks
     std::vector<ToolCall> tool_calls;
     uint32_t prompt_tokens = 0;
+    uint32_t reused = 0;  // prompt tokens resumed from a kept / forked state (the scheduler's admission value)
     uint32_t completion_tokens = 0;
     std::vector<uint32_t> token_ids;  // generated ids before EOS, when the request set return_token_ids
     // engine timings (llama.cpp `timings` fields): prefill / decode wall time, speculative drafts proposed / accepted

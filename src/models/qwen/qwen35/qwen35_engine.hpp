@@ -587,6 +587,10 @@ private:
     // Flat stores keep one page per slot and the kernels read base() directly.
     void fill_kv_pages();
 
+    // The active slot's conversation leaves the KV pool (evict_slot): its kept state goes to the park and its pages
+    // back to the pool; the slot is left with an empty store, whose pages the next request takes back (dflash_begin)
+    void evict_active_slot();
+
     // All K/V cache bytes in position order, flat and paged alike (TQLLM_KV_DUMP byte-compares the two runs).
     void kv_dump(const char * path);
 
@@ -685,6 +689,7 @@ private:
         double t_draft = 0, t_verify = 0, t_tail = 0, prefill_ms = 0;
         std::chrono::steady_clock::time_point decode_start;
     } gen;
+    uint32_t last_reused = 0;  // prompt tokens the slot's last prefill resumed from its kept state (survives the request)
     // Multi-slot serving: the active slot's sequence state lives in the members above (key_cache, conv_state, ...);
     // the others are parked here and swapped in by select_slot, so single-slot code paths are unchanged.
     struct SeqState {
@@ -698,6 +703,7 @@ private:
         SamplingParams samp;
         std::mt19937_64 rng{0};
         Gen gen;
+        uint32_t last_reused = 0;  // the slot's last prefill's reused prompt tokens (prefill_reused)
         bool pc_live = false;
         uint32_t pc_snap = 0;
         std::vector<uint32_t> pc_seq;
@@ -1726,6 +1732,12 @@ public:
     // fork the parent slot's conversation into the idle branch slot at the parent's kept position (qwen35_forward.cpp):
     // the branch shares the parent's KV pages, takes its recurrent state and prefills only its own suffix
     void fork_state(int parent_slot, int branch_slot, uint32_t pos) override;
+    // the longest kept position of the slot's conversation that is a prefix of the prompt (0: none, or not forkable);
+    // prompt tokens the slot's last prefill reused from its kept state
+    uint32_t fork_pos(int slot, const std::vector<uint32_t> & prompt) const override;
+    uint32_t prefill_reused(int slot) const override;
+    // evict the idle slot's conversation from the KV pool (kept state to the park, pages back to the pool)
+    void evict_slot(int slot) override;
     // the slot's kept state (the prompt park's parts) as a conversation state blob, and back into a slot (qwen35_forward.cpp)
     std::unique_ptr<StateBlob> export_state(int slot) override;
     std::string import_state(int slot, const StateBlob & blob) override;

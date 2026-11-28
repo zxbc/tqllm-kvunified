@@ -6,6 +6,7 @@
 //   paged   fixed-size pages taken on demand
 //   tiered  paged; when the device pool is full the oldest unpinned page moves to host memory
 // Positions are cache positions (KvStep::dpos), never RoPE positions. The DFlash drafter's caches are not stored here.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -143,6 +144,18 @@ public:
     // copied prefix [page start, pos), and [pos, ...) is the branch's own to write. false (store left empty): no free
     // device page for the partial page, and one is needed. A flat store (one page spans the context) throws.
     bool fork_from(KvStore & parent, int64_t pos);
+    // Positions [0, shared_upto()) of this store are shared with other stores (fork_from): a write there would corrupt
+    // the other owners' pages, so it must first detach_shared below the write point. 0: nothing shared.
+    int64_t shared_upto() const { return shared_upto_; }
+    // The other side of a fork, on the parent's store: its positions [0, upto) now have another owner (the forked
+    // store's pages) and a write there must detach_shared too. The bound only ever grows (an owner dropping a page
+    // shrinks the sharing; a stale-high bound only detaches a little more than it needs to).
+    void note_shared(int64_t upto) { shared_upto_ = std::max(shared_upto_, upto); }
+    // The store is about to overwrite positions [keep, ...): the shared pages below keep keep their content and stay
+    // shared, the shared page holding keep becomes a private copy of its first (keep - page start) rows, and every
+    // shared page above it a fresh private page (its content is discarded). false: no free page for a replacement
+    // (the store is left unchanged).
+    bool detach_shared(int64_t keep);
 
     int64_t context() const { return context_; }
     int64_t page() const { return pool_.geometry().page; }
@@ -163,6 +176,7 @@ protected:
     bool evicts_ = false;           // tiered: take_device may offload
     bool prot_ = false;             // protected (active): offload refuses while set
     int64_t mark_ = -1;             // last valid position (a forked store starts at its fork point, behind its pages)
+    int64_t shared_upto_ = 0;       // positions [0, shared_upto()) shared with other stores (fork_from)
     std::vector<KvTier> tier_;      // per logical page
     std::vector<int32_t> id_;       // page id in that tier
     std::vector<int32_t> dev_table_;

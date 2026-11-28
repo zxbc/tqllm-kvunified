@@ -351,6 +351,7 @@ void KvStore::truncate(int64_t end) {
     }
     pinned_pages_ = std::min(pinned_pages_, pages());
     if (mark_ >= 0) mark_ = std::min(mark_, std::max<int64_t>(0, end));
+    shared_upto_ = std::min(shared_upto_, keep * page());  // a shared page given back is no longer shared
 }
 
 bool KvStore::offload(int64_t lp) {
@@ -397,6 +398,8 @@ bool KvStore::fork_from(KvStore & parent, int64_t pos) {
     if (pos < 0 || pos > parent.reserved()) throw std::invalid_argument("KV store: fork position outside the parent's data");
     const int64_t pg = page();
     const int64_t full = pos / pg, off = pos % pg;
+    for (int64_t lp = 0; lp < full; ++lp)
+        if (parent.tier_[size_t(lp)] != KvTier::device) return false;  // a host page cannot be aliased (attention reads device pages)
     if (off && pool_.free_pages(KvTier::device) == 0) return false;  // the partial page is wanted and none is free; stay empty
     for (int64_t lp = 0; lp < full; ++lp) {  // whole pages: the parent's pages, one more owner each
         const KvTier tier = parent.tier_[size_t(lp)];
@@ -415,7 +418,36 @@ bool KvStore::fork_from(KvStore & parent, int64_t pos) {
         dev_table_.push_back(id);
     }
     mark_ = pos;
+    shared_upto_ = full * pg;  // the whole pages are the parent's: a write below there needs detach_shared
     pinned_pages_ = std::min(parent.pinned_pages_, pages());
+    return true;
+}
+
+bool KvStore::detach_shared(int64_t keep) {
+    if (keep < 0) keep = 0;
+    const int64_t pg = page();
+    const int64_t F = shared_upto_ / pg;  // the shared pages: [0, F)
+    const int64_t lo = keep / pg;         // the shared page that holds keep (the first one the write touches)
+    if (F <= 0) {
+        shared_upto_ = 0;
+        return true;
+    }
+    if (lo >= F) return true;  // the write stays above the shared region: the pages stay the parent's
+    // Every replacement page first: a pool that runs out leaves the store exactly as it was
+    std::vector<int32_t> fresh(size_t(F - lo), -1);
+    for (int64_t i = 0; i < F - lo; ++i) {
+        fresh[size_t(i)] = pool_.take(KvTier::device);
+        if (fresh[size_t(i)] < 0) return false;
+    }
+    for (int64_t lp = lo; lp < F; ++lp) {
+        if (lp == lo && keep % pg)  // the write starts mid-page: its first rows stay (private now)
+            pool_.move_part(tier_[size_t(lp)], id_[size_t(lp)], KvTier::device, fresh[size_t(lp - lo)], keep % pg);
+        pool_.give(tier_[size_t(lp)], id_[size_t(lp)]);
+        tier_[size_t(lp)] = KvTier::device;
+        id_[size_t(lp)] = fresh[size_t(lp - lo)];
+        dev_table_[size_t(lp)] = fresh[size_t(lp - lo)];
+    }
+    shared_upto_ = lo * pg;  // the pages below keep stay the parent's
     return true;
 }
 

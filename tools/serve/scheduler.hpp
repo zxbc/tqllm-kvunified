@@ -170,7 +170,9 @@ private:
         ChatRequest req;
         std::vector<uint32_t> prompt;
         PreparedImages images;
-        uint32_t count = 0, reused = 0;  // reused: prompt tokens the engine resumed at admission (prefix_reuse)
+        uint32_t count = 0, reused = 0;  // reused: prompt tokens the engine resumed at admission (prefix_reuse / fork_at)
+        int fork_from = -1;  // admission forked this request from the idle slot's conversation, at position fork_at
+        uint32_t fork_at = 0;
         DecodeResult result;
         bool done = false;
         bool stream = false, cancel = false;  // stream: partial / version updated after every step
@@ -204,6 +206,7 @@ private:
         uint64_t st[5] = {};
         finish(tokenizer_, job->req, model_.spec_finish(st), job->result);
         set_timings(job->result, st);
+        job->result.reused = job->reused;
         {  // what the router reads: this slot now holds the conversation; measured rates for the cost model
             std::lock_guard<std::mutex> lock(mutex_);
             const auto & r = job->result;
@@ -281,13 +284,44 @@ private:
                 // first come first served; each request takes the free slot that reuses most of its prompt (an agent's
                 // next turn goes back to the slot holding its conversation), else the free slot reused least recently
                 while (!queue_.empty() && busy < limit_ && admission_open(finished_, wait_until_)) {
-                    int best = -1; uint32_t reuse = 0;
+                    // mid-turn side request: a running request's prompt is this one's prefix (the same conversation's
+                    // next turn, sent before the reply finished). Defer until that turn finishes: the request then
+                    // resumes in the slot the running one leaves instead of re-prefilling its prefix elsewhere.
+                    {
+                        bool defer = false;
+                        for (const auto & a : active_)
+                            if (a && queue_.front()->prompt.size() >= a->prompt.size() &&
+                                std::equal(a->prompt.begin(), a->prompt.end(), queue_.front()->prompt.begin()))
+                                defer = true;
+                        if (defer) { wait_until_ = finished_ + 1; break; }
+                    }
+                    int best = -1; uint32_t reuse = 0, free_slots = 0;
                     for (size_t s = 0; s < active_.size(); ++s) {
                         if (active_[s]) continue;
+                        ++free_slots;
                         const uint32_t r = queue_.front()->images.spans.empty() ? model_.prefix_reuse(int(s), queue_.front()->prompt) : 0;
                         if (best < 0 || r > reuse || (r == reuse && used_[s] < used_[size_t(best)])) { best = int(s); reuse = r; }
                     }
                     if (best < 0) break;
+                    queue_.front()->fork_from = -1;  // an OOM-requeued job was admitted before: decide the fork fresh
+                    // The request's own slot holds an idle conversation that covers most of the prompt at a kept position:
+                    // fork it into another free slot instead of overwriting the parent's state (the parent's pages stay in
+                    // the pool, so its next turn resumes without re-prefilling; the parent's own next turn takes the slot in
+                    // place, fork_pos returns 0 for it). The branch takes the least recently used other free slot.
+                    if (free_slots >= 2 && queue_.front()->images.spans.empty()) {
+                        const uint32_t fp = model_.fork_pos(best, queue_.front()->prompt);
+                        if (fp >= kShareGain) {
+                            int branch = -1;
+                            for (size_t s = 0; s < active_.size(); ++s)
+                                if (!active_[s] && s != size_t(best) && (branch < 0 || used_[s] < used_[size_t(branch)])) branch = int(s);
+                            if (branch >= 0) {
+                                queue_.front()->fork_from = best;
+                                queue_.front()->fork_at = fp;
+                                best = branch;
+                                reuse = fp;  // the branch's prefill resumes at the fork position
+                            }
+                        }
+                    }
                     ++busy;
                     used_[size_t(best)] = ++clock_;
                     if (!slot_text_[size_t(best)].empty()) {  // its kept state goes to the engine's park (if it has one)
@@ -295,7 +329,7 @@ private:
                         if (parked_text_.size() > 4 * active_.size()) parked_text_.pop_back();
                     }
                     slot_text_[size_t(best)].clear(); slot_tokens_[size_t(best)].clear();  // its K/V is about to be overwritten
-                    queue_.front()->reused = reuse;
+                    queue_.front()->reused = queue_.front()->fork_from >= 0 ? queue_.front()->fork_at : reuse;
                     if (tqllm::debug_on("park"))  // the conversation key the router logs too (router.hpp HolderMemory::key)
                         std::fprintf(stderr, "tqserve: admit key %zx -> slot %d, reuse %u of %zu\n", HolderMemory::key(queue_.front()->req.prompt_text) & 0xffffff,
                                      best, reuse, queue_.front()->prompt.size());
@@ -318,7 +352,18 @@ private:
                 auto & job = active_[s];
                 if (!job || std::find(admitted.begin(), admitted.end(), job) == admitted.end()) continue;
                 try {
-                    if (job->images.spans.empty() && job->prompt.size() > kShareGain) {  // admission.hpp share_source
+                    if (job->fork_from >= 0) {  // admission forked this request from an idle conversation
+                        try {
+                            model_.fork_state(job->fork_from, int(s), job->fork_at);
+                            if (tqllm::debug_on("park"))
+                                std::fprintf(stderr, "tqserve: slot %d forks slot %d's conversation at %u\n", int(s), job->fork_from,
+                                             job->fork_at);
+                        } catch (const std::exception & e) {
+                            job->fork_from = -1;  // the engine left the slot's store healthy: prefill from scratch
+                            std::fprintf(stderr, "tqserve: fork into slot %d refused (%s): prefilling from scratch\n", int(s), e.what());
+                        }
+                    }
+                    if (job->fork_from < 0 && job->images.spans.empty() && job->prompt.size() > kShareGain) {  // admission.hpp share_source
                         const int from = share_source(int(active_.size()), int(s), model_.prefix_reuse(int(s), job->prompt),
                                                       [&](int o) { return model_.prefix_reuse(o, job->prompt); });
                         if (from >= 0 && model_.share_kept(from, job->prompt) && tqllm::debug_on("park"))
