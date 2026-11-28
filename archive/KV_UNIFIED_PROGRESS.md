@@ -806,3 +806,19 @@ at 6647, past the whole shared history). Both forks are the same rule doing its 
 divergent request branches, the parent's state stays intact in its slot; the check is
 parent-agnostic on purpose. If the echo round-trip *were* bit-exact, turn 2 would resume in
 place and the branch would fork slot 0 directly.
+
+## Post-port: fork curation + 27B agentic validation (2026-11-28)
+
+- Fork curated and pushed as the new private repo `zxbc/tqllm-kvunified` (README gains a
+  "Branching conversations: KV sharing" section; the upstream remote is kept as `upstream`).
+  The design doc stays out of the repo, as always.
+- The documented follow-ups (pool oversizing, resident-parked stores, per-page token-hash
+  metadata) are parked as an **optional** todo — the port is complete without them. Suggested
+  order: oversizing, then resident-parked + hashes together.
+- `kv-share-agentic-27b.sh` staged for the host: the production UD-IQ4_XS 27B on the 3090,
+  paged + flag on, 3 slots x 16384, against the design's agentic shapes — subagent fan-out on
+  a shared long system prompt (the `pc_sys` boundary), a branch with a divergent final echo,
+  the parent's continuation after the branch (shared pages stay intact), a mid-turn side
+  request (decision 1's defer/fork boundary), pool pressure, and a flag-off A/B arm for the
+  TTFT delta. Content checks ride on deterministic notes (depot arithmetic the model must
+  read from the shared prefix). Run pending.

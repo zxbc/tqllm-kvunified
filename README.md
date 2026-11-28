@@ -36,6 +36,46 @@ Flash-Next setup (RTX 30 or newer with 24 GB and 64 GB RAM, or a GB10):
 [YTan2000/Qwen3.8-Flash-Next-tqLLM](https://huggingface.co/YTan2000/Qwen3.8-Flash-Next-tqLLM).
 [Benchmarks](docs/BENCHMARKS.md).
 
+## Branching conversations: KV sharing (this fork)
+
+Agentic serving re-prefills the same long history over and over: every side request a
+conversation spawns (a subagent, a side question, an alternative reply) re-reads the whole
+shared prefix from scratch. This fork adds an opt-in **branching K/V**: when a request's
+prompt matches another conversation's stored prefix up to a kept turn boundary, the server
+forks the branch into a free slot and aliases the shared K/V pages instead of re-prefilling
+them. The branch computes only the suffix after the shared prefix; the parent keeps its state
+untouched; a fork costs one partial page (at most 256 positions) plus the recurrent state at
+the fork point.
+
+- **Opt-in, off by default** — set `TQLLM_KV_SHARE=on`; nothing changes until you do.
+- **Needs `--kv-store paged`** (or `tiered`): the flat store is one page the whole
+  conversation rewrites, so it cannot share. The load refuses with the conflicting option
+  named. Incompatible with `--kv-compact` (TqCache rewrites old rows in place).
+- A request only forks when it shares a kept turn boundary of at least 4096 tokens with an
+  idle conversation; a request whose divergence comes before every kept position of its
+  parent (e.g. a new single-turn question with a short shared system prompt) prefills from
+  the start.
+- A fork needs the parent's slot plus one free slot for the branch: run with headroom in
+  `--np`.
+
+```sh
+TQLLM_KV_SHARE=on tqserve --model models/model.gguf --kv-store paged \
+  --prompt-park 8 --prompt-park-mb 256 --context 32768 --np 4 --port 8086
+```
+
+The load prints what it chose: the `KV share: on` line, the K/V pool headroom (how many extra
+full-context conversations the pool holds beyond the slots), and the park byte budget. Forks
+log under `TQLLM_DEBUG=park` (`slot 1 forks slot 0's conversation at 6647`). `--prompt-park N`
+and `--prompt-park-mb M` size the host-side park for conversations whose K/V leaves the device
+pool.
+
+What it buys in practice: on a long conversation, a side request's time-to-first-token drops
+from "prefill the whole history" to "prefill the delta" — everything up to the kept boundary
+is reused byte-for-byte (shared pages are read-only and identical, so outputs are unchanged).
+The gain grows with the shared prefix and is largest exactly where agentic serving hurts: many
+short requests over one long shared conversation. It does not speed up a cold first request,
+and it only engages between conversations the server can match.
+
 ## Supported models
 
 Checked on the release build: the model loads and answers fixed questions correctly (1.7.0: Flash-Next and Inkling-2-Mini on RTX 3090 and DGX Spark / GB10, Inkling-2-Mini on an M5 Pro Mac).
