@@ -763,11 +763,10 @@ void Qwen35Engine::allocate() {
         throw std::runtime_error("--mtp drafts for one slot only for now: use --np 1 (or -md for --np > 1)");
     chain2 = cfg.gated_attention && kvf->tree_ok() && kv_row_bytes(true) % 16 == 0 && kv_row_bytes(false) % 16 == 0 && !tqllm::debug_on("attn_one_part");
     qsa_setup();
-    // tree verify: with a DFlash drafter when the KV format has tree attention (--no-tree: chain)
+    // tree verify: with a DFlash drafter when the KV format has tree attention (--no-tree: chain). Paged stores read
+    // the rows through the page table in the same two-part attention (attn_mq_k + attn_blk_k, both paged since Phase 1);
+    // qwen35_paged with a drafter keeps paged tree verify honest against flat.
     if (cfg.gated_attention && opt.tree && !opt.draft_model.empty() && kvf->tree_ok()) {
-        if (std::string(kv_store_policy(opt.kv_store)->name()) != "flat")
-            throw std::runtime_error(std::string("--kv-store ") + kv_store_policy(opt.kv_store)->name() +
-                                     ": tree verify (drafter trees) is flat-only so far");
         if (kv_row_bytes(true) % 16 || kv_row_bytes(false) % 16)
             throw std::runtime_error("tree verify: KV rows must be a multiple of 16 bytes");
         tree_mode = true;

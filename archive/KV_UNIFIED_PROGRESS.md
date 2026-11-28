@@ -72,6 +72,31 @@ Read the numbers with two caveats: the in-test decode tok/s is the `attn_split_k
 production box runs the UD-IQ4_XS file on the local fork, a third weight set (its tok/s,
 user-reported, is the third reference point).
 
+## Tree verify on paged (boundary resolved 2026-11-28, host verification pending)
+
+The serve A/B with the production pairing (DFlash2 drafter, tree verify) hit the Phase-1
+flat-only guard (`qwen35_load.cpp`: `tree verify (drafter trees) is flat-only so far`). The
+guard was a conservative boundary, not a kernel gap: the whole tree-verify chain is already
+paged-ready —
+
+- the two-part verify attention: `attn_mq_k`'s cache part (per-position page addressing, the
+  tree `blk` limit included) and `attn_blk_k`'s ancestor part (per-slot page base), both with
+  paged branches since increment B; `mq_launch` passes the page tables down the `par` (tree /
+  chain) path;
+- the writers: `cache_write_multi` with the page table;
+- the commit: `commit_body` replays the accepted tokens into the per-slot GDN conv / recurrent
+  buffers only — it never touches the pool;
+- the drafter reads its own ring caches, never the pool.
+
+The paged branch had simply never been *run* in tree mode: the Phase-1 test model has no
+drafter, and the guard kept any drafter off the paged store. Resolution: the guard is removed
+(the KV-row-multiple-of-16 check stays); `tests/qwen35_paged.cpp` takes an optional drafter
+(`TQLLM_TEST_DRAFTER` + `TQLLM_TEST_DRAFT_VOCAB`, the `copy_first` convention) so the host run
+verifies paged tree verify against flat at 27B with the real DFlash2 drafter before the serve
+A/B (both stores, tree mode) runs. Outstanding after the host run: the GB10 deferred-commit
+path (`defer`, cc >= 10) with paged tree verify stays unverified (the host is a 3090,
+`defer` = false), and QSA stays flat-only.
+
 ## Scope (design doc, Phase 1)
 
 - Lift the flat-only throw in `qwen35_load.cpp` for `--kv-store paged` / `tiered`.
