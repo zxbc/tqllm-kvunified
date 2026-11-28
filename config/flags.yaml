@@ -19,6 +19,10 @@ flags:
     kind: debug
     default: "-"
     doc: "FILE (qwen35): after every prefill, write the whole K/V cache to FILE in canonical position order [layer][side][page][position][record], flat and paged alike, so a flat and a paged run byte-compare"
+  - name: TQLLM_KV_SHARE
+    kind: user
+    default: "off"
+    doc: "on (qwen35, --kv-store paged or tiered): a request whose prompt shares a kept turn with an idle slot forks that conversation instead of overwriting it - the branch aliases the parent's KV pages and prefills only its own suffix (never with --kv-compact or the staged --kv-host tail)"
   - name: TQLLM_MATVEC_RULE
     kind: user
     default: "-"

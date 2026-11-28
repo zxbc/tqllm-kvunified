@@ -19,6 +19,10 @@ struct ByteChannel {
     virtual void recv(void * p, size_t n) = 0;
 };
 
+// The KV pool of a paged store, for the fit's headroom print: the device pages it holds, the ones no store owns and
+// the pages one full context takes. pages -1: no paged pool (a flat store is one page spanning the context).
+struct KvPoolInfo { int64_t pages = -1, free_pages = 0, pages_per_context = 0; };
+
 struct Engine {
     virtual ~Engine() = default;
     // set by an engine that is one rank of --split layer: Model wraps it in a LockstepEngine over this channel
@@ -164,6 +168,7 @@ struct Engine {
     virtual size_t kv_host_bytes() const { return 0; }   // KV bytes in host memory (the --kv-host tail)
     virtual size_t kv_device_bytes() const { return 0; } // KV bytes in device memory (pool pages incl. granule rounding)
     virtual size_t kv_round_bytes() const { return 0; }  // most device memory a host tail rounds up (mapping granules)
+    virtual KvPoolInfo kv_pool_info() const { return {}; }  // the fit prints the pool's room for more resident conversations
     // device bytes this load moved to host memory for the LM head (head true) / token embeddings (the fit's placement)
     virtual size_t host_placed_bytes(bool head) const { (void)head; return 0; }
     virtual bool kv_idle_pending() const { return false; }  // TqCache compaction work is waiting (call kv_idle_step when idle)

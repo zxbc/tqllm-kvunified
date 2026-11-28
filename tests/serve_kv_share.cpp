@@ -100,6 +100,7 @@ int main() {
     const int notes = std::atoi(std::getenv("TQLLM_SERVE_NOTES") ? std::getenv("TQLLM_SERVE_NOTES") : "420");
     const int cnotes = std::atoi(std::getenv("TQLLM_SERVE_NOTES_C") ? std::getenv("TQLLM_SERVE_NOTES_C") : "300");
     // fork / admit lines for the checks below, the old prefill dispatch for identical numbers across runs
+    setenv("TQLLM_KV_SHARE", "on", 1);  // the flag under test (default off: admission takes the park path instead)
     setenv("TQLLM_DEBUG", "prefill_path:old,park", 1);
     try {
         tqllm::Tokenizer tok;

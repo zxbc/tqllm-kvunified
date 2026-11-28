@@ -1889,9 +1889,14 @@ void Qwen35Engine::park_init(int slots) {
         n = int(std::min<size_t>(size_t(4) * size_t(slots), per ? budget / per : 0));
     }
     if (n <= 0) return;
-    park_ = make_state_store("local", StateStoreOptions{n});
-    std::fprintf(stderr, "tqllm: prompt park: %d kept conversations outside the slots (up to %.2f GB host memory)\n", n,
-                 double(per) * n / 1e9);
+    StateStoreOptions so;
+    so.spaces = n;
+    so.byte_budget = size_t(opt.prompt_park_mb) << 20;  // --prompt-park-mb (0: the spaces alone cap the park)
+    park_ = make_state_store("local", so);
+    char cap[64] = "";
+    if (opt.prompt_park_mb) std::snprintf(cap, sizeof cap, ", capped at %ld MiB in total", opt.prompt_park_mb);
+    std::fprintf(stderr, "tqllm: prompt park: %d kept conversations outside the slots (up to %.2f GB host memory%s)\n", n,
+                 double(per) * n / 1e9, cap);
 }
 
 uint32_t Qwen35Engine::park_best(const std::vector<uint32_t> & prompt, uint64_t * conv) const {
@@ -2133,6 +2138,7 @@ std::string Qwen35Engine::import_state(int slot, const StateBlob & blob) {
 // no room refuses the fork: the fallback prefill parks it itself); a fork that fails after the reset rebuilds the
 // branch's store from the pool, so the fallback prefill runs on a healthy slot.
 void Qwen35Engine::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
+    if (!kv_share) throw std::runtime_error("fork_state needs TQLLM_KV_SHARE=on");
     if (parent_slot < 0 || parent_slot >= nslots || branch_slot < 0 || branch_slot >= nslots)
         throw std::out_of_range("fork_state: slot out of range");
     if (parent_slot == branch_slot) throw std::invalid_argument("fork_state: the parent and the branch must be different slots");
@@ -2211,6 +2217,7 @@ void Qwen35Engine::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
 // itself (a rerun of an earlier prompt, or the next turn past the stored reply) and takes the slot in place: only a
 // prompt that diverges from the stored conversation forks.
 uint32_t Qwen35Engine::fork_pos(int s, const std::vector<uint32_t> & prompt) const {
+    if (!kv_share) return 0;  // sharing off: the scheduler takes the park path instead (admission's share_source)
     if (!pc_on || s < 0 || s >= nslots) return 0;
     const bool live = s == active;
     const auto & q = parked[size_t(s)];

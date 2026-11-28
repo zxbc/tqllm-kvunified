@@ -95,6 +95,13 @@ public:
         graph_keep = size_t(std::max(0L, opt.graph_keep_mb)) << 20;
         if (slots < 1 || slots > 64) throw std::invalid_argument("slots must be in 1..64");
         if (!context_) throw std::invalid_argument("context must be positive");
+        // TQLLM_KV_SHARE (config/flags.yaml, default off): branch-sharing KV (a request that shares a kept turn with an idle
+        // slot forks it instead of overwriting it). The load-time validation (paged store, no --kv-compact / staged tail)
+        // runs in alloc_seq_state, where the staged mode is known.
+        if (const char * v = std::getenv("TQLLM_KV_SHARE")) {
+            if (std::strcmp(v, "on") == 0) kv_share = true;
+            else if (std::strcmp(v, "off") != 0) throw std::invalid_argument("TQLLM_KV_SHARE must be on or off");
+        }
         // a .gguf file, or a checkpoint folder hf_arch.cpp maps (exl3 as published): both read through gguf_open
         const bool gguf = (path.size() > 5 && path.compare(path.size() - 5, 5, ".gguf") == 0) || hf_folder_arch(path) == "qwen35";
         std::unique_ptr<GgufFile> gf;
@@ -199,6 +206,13 @@ public:
     size_t host_placed_bytes(bool head) const override { return head ? placed_head_b : placed_embed_b; }
     size_t placed_head_b = 0, placed_embed_b = 0;
     size_t kv_round_bytes() const override { return kv_mem ? size_t(nslots) * kv_pool_layers() * 2 * kv_mem->granule() : 0; }
+    // the fit's pool headroom print (load_fitted): the paged pool's device pages, its free pages and the pages one
+    // full context takes; pages -1: a flat store (one page spans the context)
+    KvPoolInfo kv_pool_info() const override {
+        if (!kv_pool || kv_pool->geometry().page >= context_) return {};
+        const int64_t page = kv_pool->geometry().page;
+        return {kv_pool->pages(KvTier::device), kv_pool->free_pages(KvTier::device), (int64_t(context_) + page - 1) / page};
+    }
     // TqCache compaction: the next 8K block at cmp_pos is fully in host memory and there are enough recent queries
     bool kv_idle_pending() const override { return !opt.kv_compact_turn && cmp_pending(); }
     bool cmp_pending() const;
@@ -312,6 +326,7 @@ private:
     std::unique_ptr<KvPool> kv_pool;
     std::unique_ptr<KvStore> kv_seq;   // the active slot's KV rows; key_cache / value_cache view them per attention layer
     bool kv_staged = false;            // old positions in host memory, staged back per attention layer (KvGeometry::staged)
+    bool kv_share = false;             // TQLLM_KV_SHARE=on: fork admission (fork_pos / fork_state); off: the park stays the fallback
     Buf d_stage_bytes;                 // [K, V] bytes per layer to stage (device: captured graphs read it at run time)
     cudaStream_t kv_side{};
     cudaEvent_t kv_fork{}, kv_ready[2]{}, kv_done[2]{};

@@ -252,6 +252,7 @@ public:
     size_t kv_host_bytes() const override { return e_->kv_host_bytes(); }
     size_t kv_device_bytes() const override { return e_->kv_device_bytes(); }
     size_t kv_round_bytes() const override { return e_->kv_round_bytes(); }
+    KvPoolInfo kv_pool_info() const override { return e_->kv_pool_info(); }
     size_t host_placed_bytes(bool head) const override { return e_->host_placed_bytes(head); }
     bool kv_idle_pending() const override { return e_->kv_idle_pending(); }
     bool kv_idle_step() override { call(lockstep::Writer(lockstep::Op::kv_idle_step)); return e_->kv_idle_step(); }

@@ -40,6 +40,8 @@ struct EngineOptions {
                                     // memory with --exact off, decode_rules.hpp prompt_cache_by_fit)
     int prompt_park = -1;       // --prompt-park N: kept conversation states parked outside the slots (host memory), so a
                                 // follow-up resumes after its slot served others; -1: from memory, 0: off
+    long prompt_park_mb = 0;    // --prompt-park-mb M: the park's byte budget in MiB (0: none - the spaces of --prompt-park only);
+                                // over budget the park's own order applies (dead states first, then live, never the request's own)
     bool kv_stage = true;  // --kv-stage on|off: with --kv-host, old positions move to host and are staged back per layer at
                            // link speed (one slot, compressed KV); off: the newest positions stay in host memory
     long kv_host = -1;  // --kv-host N: last N positions of each sequence's KV in host memory (read over PCIe); -1: the fit

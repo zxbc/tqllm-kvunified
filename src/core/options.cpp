@@ -136,6 +136,7 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
         o.prompt_cache = v == "on"; o.prompt_cache_set = true;
     }
     else if (a == "--prompt-park") o.prompt_park = std::stoi(value());
+    else if (a == "--prompt-park-mb") o.prompt_park_mb = count(0);
     else if (a == "--rope-scaling") o.rope.type = value();
     else if (a == "--rope-scale") o.rope.factor = std::stof(value());
     else if (a == "--yarn-orig-ctx") o.rope.orig_ctx = std::stol(value());

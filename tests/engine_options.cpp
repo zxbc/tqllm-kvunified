@@ -92,6 +92,9 @@ int main() {
     expect(!d.gdn_state_f16 && parse({"--gdn-state", "f16"}).gdn_state_f16 && !parse({"--gdn-state", "f32"}).gdn_state_f16,
            "--gdn-state f32|f16 (f32 default)");
     expect(throws({"--gdn-state", "bf16"}), "--gdn-state needs f32 or f16");
+    expect(d.prompt_park_mb == 0 && parse({"--prompt-park-mb", "2048"}).prompt_park_mb == 2048 &&
+           parse({"--prompt-park-mb", "0"}).prompt_park_mb == 0, "--prompt-park-mb (MiB byte budget for the park, 0 = spaces only)");
+    expect(throws({"--prompt-park-mb", "-1"}), "negative --prompt-park-mb rejected");
     expect(!tqllm::exact_conflicts(parse({"--gdn-state", "f16"}), false, false, no_env).empty(), "--gdn-state f16 is not exact");
     expect(throws({"--prefill-reserve-mb", "-5"}), "negative --prefill-reserve-mb rejected");
     expect(throws({"--prefill-chunk"}), "missing value rejected");

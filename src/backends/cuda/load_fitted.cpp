@@ -103,6 +103,13 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
     const FitSetting asked{opt.kv_format(), ctx, long(opt.ubatch), long(opt.gemm_rows)};
     auto finish = [&](std::unique_ptr<Engine> en) {
         if (!en) return en;
+        // the paged KV pool's headroom: the pool is sized for the slots, so a fork needs no pages (it aliases the parent's)
+        // and every evicted conversation's pages become free for the next fork / resident conversation
+        if (const KvPoolInfo p = en->kv_pool_info(); p.pages >= 0)
+            std::fprintf(stderr, "tqllm: fit: KV pool: %lld device pages (%lld per context), %lld free - %lld more full-context "
+                                 "resident conversation(s) beyond the %d slots (a fork adds none: it aliases the parent's pages)\n",
+                         (long long) p.pages, (long long) p.pages_per_context, (long long) p.free_pages,
+                         (long long) (p.pages_per_context ? p.free_pages / p.pages_per_context : 0), slots);
         // the fit may move weights and KV between device and host (same results). Settings that change the arithmetic (KV
         // codec, context, prefill buffers, weight blocks) are applied automatically and announced (also in /health); an
         // explicit --kv / -ub / --gemm-rows / --context is never overridden. -fitl off refuses them instead.

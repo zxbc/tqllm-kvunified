@@ -53,6 +53,7 @@ int main() {
     // The runs must take identical GEMM paths: pin the prefill path rule (the live-timed crossover reads free
     // memory) and the chunk width.
     if (!std::getenv("TQLLM_DEBUG")) setenv("TQLLM_DEBUG", "prefill_path:old", 1);
+    setenv("TQLLM_KV_SHARE", "on", 1);  // the fork path is opt-in (default off); fork_state refuses without it
     try {
         tqllm::Tokenizer tok;
         tok.load(tokp ? tokp : model);

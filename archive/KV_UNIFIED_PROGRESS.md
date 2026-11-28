@@ -1,22 +1,14 @@
-# KV-unified port — progress (Phase 0 refcounted pages + `fork_from`; Phase 1 paged KV in the qwen35 attention; Phase 2 engine fork; Phase 3 scheduler fork)
+# KV-unified port — progress (Phase 0 refcounted pages + `fork_from`; Phase 1 paged KV in the qwen35 attention; Phase 2 engine fork; Phase 3 scheduler fork; Phase 4 flag, validation and sizing)
 
 Work log for the branch-sharing KV cache port: Phase 0 (refcounted pool pages + `fork_from` in
 `src/kv`) and Phase 1 (paged KV reads in the qwen35 attention).
 Companion to the design doc in `archive/` (do not reference its file name from build/source files;
 `test_archive_not_referenced` fails on such references).
 
-Status: 2026-11-28 — **Phase 2 (fork at the kept-turn boundary) COMPLETE, host-verified**
-(`qwen35_fork`: branch continuation identical to the parent's output, the branch's own tail = a
-cold prefill, a non-kept fork refused, the parent's output and K/V cache unchanged around the
-fork). Phase 0 (refcounted pages + `fork_from` in `src/kv`; verified in the sandbox) and
-**Phase 1 COMPLETE.** All four increments VERIFIED on the host. Round-trip 10: build PASS, no-model
-ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS for **all nine formats** (bf16,
-tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2, q8k-turbo3v), paged
-tqserve starts. Every registered KV format now runs paged, byte-identical to flat.
-Follow-ups (outside Phase 1): exercise the paged decode path `attn_split_k` on a TQ3_4S /
-BF16-weights model (e.g. the 27B on the host — the 0.8B test model routes through
-verify+commit, so `attn_split_k` is compile-checked only; prepared 2026-11-28, "the 27B
-decode-path run" below), and state export/import on paged (it skips layers with null `p`).
+Status: 2026-11-28 — **Phases 0-4 COMPLETE, all host-verified** (paged KV for all nine KV
+formats; engine `fork_state`; the scheduler fork with the park fallback; the `TQLLM_KV_SHARE`
+flag with load-time validation, the `--prompt-park-mb` park byte budget, and the fit pool
+headroom line). See the Phase 4 section at the end of this file.
 
 ## The 27B decode-path run (done 2026-11-28, host-verified)
 
@@ -725,3 +717,92 @@ increment is verified on the GPU host.
   host page and fails) — safe, since the device pool holds the whole context.
 - `test_archive_not_referenced`: no archive file name may appear in `.txt/.cmake/.cpp/.cu/.cuh/.hpp/.h/.inc/.py/.sh/.yml/.yaml`
   files or the Dockerfile.
+
+## Phase 4 — configuration, sizing, rollout (complete 2026-11-28, host-verified)
+
+Design doc §5: make the fork opt-in, validate the load, and make the pool's room visible. No
+behaviour change for any existing user: everything is default-off.
+
+- **`TQLLM_KV_SHARE`** (env, `config/flags.yaml`: default off, owner qwen35, no expiry — rule 9;
+  `gen_flags.py --check` passes). Parsed in the qwen35 engine constructor (only `on` / `off`
+  accepted, anything else throws). It gates the two entry points, nothing else:
+  - `fork_pos` returns 0 when off — the scheduler's admission then simply never forks (it needs
+    `fork_pos >= kShareGain`), and the park / `share_kept` path takes the request as before. No
+    scheduler change.
+  - `fork_state` throws when off — a test or tool that calls it directly gets an error instead of
+    a silent no-op gate.
+  - When on, the load prints `tqllm: KV share: on (<store> KV, <n> slots): …`.
+- **Load-time validation** (`alloc_seq_state`, first-slot pool branch — the one place where the
+  staged mode is known): a flat store is refused ("a flat store is one page the whole
+  conversation rewrites"); a staged `--kv-host` tail is refused inside the same error ("the staged
+  --kv-host tail rewrites old KV rows in place, a shared page must never change" — checked first,
+  since staged implies flat a separate staged check would be unreachable); `--kv-compact` is
+  refused ("TqCache compaction rewrites old KV rows in place"). The pool headroom print below
+  makes the fixed tier-2 budget visible; the budget itself is the documented follow-up.
+- **`--prompt-park-mb M`** → `EngineOptions::prompt_park_mb` → `StateStoreOptions::byte_budget` in
+  `park_init`: the park's tier-2 byte budget (MiB), capping total parked bytes across all spaces
+  (over budget the park's own order applies: dead states first, then live). The park line gains
+  ", capped at M MiB in total" when set. Not added to the CLI usage text (like `--prompt-park`).
+- **Fit pool headroom**: new `KvPoolInfo {pages, free_pages, pages_per_context}` on `Engine`
+  (default `pages = -1` = no paged pool; the qwen35 override reads the pool, LockstepEngine
+  forwards it) printed by `load_fitted` after a load with a paged pool:
+  `tqllm: fit: KV pool: P device pages (Q per context), F free - F/Q more full-context resident
+  conversation(s) beyond the N slots (a fork adds none: it aliases the parent's pages)`. Honest
+  note: the pool is sized exactly `nslots × npl` pages at load, so F = 0 and the line prints
+  "0 more" until pool oversizing lands (documented follow-up; option shape open).
+- **Tests**: `tests/qwen35_fork.cpp` and `tests/serve_kv_share.cpp` now `setenv("TQLLM_KV_SHARE",
+  "on")` — they exercise the fork path, which is opt-in now. `tests/engine_options.cpp` covers
+  `--prompt-park-mb` parsing. No existing ctest name touched (rule 10).
+
+Sandbox: build + ctest 99/104 (the 5 failures are the known numpy-dependent Python converter
+tests, baseline and unrelated); `flags_registry`, `layering`, `engine_options`, `kv_store_share`,
+`serve_admission`, `conversation_state`, `public_tree` all pass. The qwen35 engine files,
+`load_fitted.cpp` and the two fork tests compile only in the host build — the host run is the
+compile check for them.
+
+**Host verification: `kv-unified-phase4.sh`** (staged beside the Phase 3 script; same container /
+build / model / splitter pattern, `~/kvunify/build`, GPU must be free — stop the production server
+on :8086 first). Order: no-model cset (+ `flags_registry`, `engine_options`) → `state_roundtrip`
+flat + paged → `qwen35_paged` bf16 → `test-qwen35-fork` → `test-serve-kv-share` (420/300 notes) →
+live `tqserve` checks on 3 slots × 8192: (a) flag **off**, flat — loads and serves both requests,
+no "KV share: on", no "fit: KV pool:" line, no fork line (the park path takes the branch);
+(b) flag **on**, `--kv-store paged --kv bf16 --prompt-park 8 --prompt-park-mb 64` — the "KV share:
+on" line, the "fit: KV pool:" line, the "capped at 64 MiB in total" park line, and a real fork
+over the chat template (below); (c) the three refusals: flat + flag, staged (`--kv-host 8192
+--kv tq3 --kv-stage on`) + flag, paged + `--kv-compact 4` + flag — each must fail the load
+naming the conflict.
+
+**The fork shape over the chat template** (host run 2: the first live scenario — a single-turn
+request A, then a divergent single-turn B — did not fork, and the engine was right): with a
+chat template, the kept state sits at the **last message start** (the generation opening,
+`kept_state_msg`), i.e. *after* the request's own question, so a divergent single-turn request
+has no kept position that is a prefix of it (`fork_pos`'s `fits` fails). The forkable shape is
+a conversation whose divergence comes at or after the kept position: the script drives a
+two-turn conversation (notes + turn 2, so the stored state is `[u1, a1, u2, a2-open]` with the
+kept state at the generation opening) and then re-sends the same history with a **different
+final assistant echo** — it shares the stored sequence up to exactly the kept position and
+diverges in the reply region, so it forks into a free slot at the generation opening instead of
+overwriting. The script also asserts the boundary in the negative: a single-turn divergent
+request must NOT fork. (The in-process `serve_kv_share` test uses raw `chat = false` prompts
+with no message starts, so its kept state falls back to the chunk grid inside the notes —
+before the question — and forks there; both shapes are the same `fits` rule.)
+
+**Host run (2026-11-28, `kv-unified-phase4.sh`): PASSED.** No-model cset 15/15 (incl.
+`flags_registry`, `engine_options`), `state_roundtrip` flat + paged, `qwen35_paged` bf16,
+`test-qwen35-fork`, `test-serve-kv-share` (byte-identical shared pages, park resume at 4608);
+flag-off flat: no share / pool / fork lines, both requests served; flag-on paged: all three
+load lines present ("KV share: on (paged KV, 3 slots)", the "fit: KV pool: 96 device pages
+(32 per context), 0 free" line, the park line with "capped at 64 MiB in total"), the
+divergent second turn forked, and the single-turn divergent request stayed cold; the three
+load refusals each named their conflict.
+
+One detail worth keeping: the branch forked **slot 1**, not slot 0 —
+`slot 2 forks slot 1's conversation at 6647`. Turn 2's echoed reply re-tokenizes slightly off
+the stored generated tokens (detokenize → template re-render → tokenize is not bit-exact), so
+turn 2's prompt diverged from the stored conversation *inside* the echoed reply, before its
+own question: turn 2 itself forked (slot 0 → slot 1 at the generation opening) instead of
+resuming in place, and the test's branch then forked the turn-2 conversation (slot 1 → slot 2
+at 6647, past the whole shared history). Both forks are the same rule doing its job — a
+divergent request branches, the parent's state stays intact in its slot; the check is
+parent-agnostic on purpose. If the echo round-trip *were* bit-exact, turn 2 would resume in
+place and the branch would fork slot 0 directly.

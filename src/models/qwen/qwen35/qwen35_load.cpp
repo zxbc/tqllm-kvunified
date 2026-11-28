@@ -444,6 +444,18 @@ void Qwen35Engine::alloc_seq_state() {
         // fit), old ones move to host and are copied back per layer; the single-token step path reads uncompressed
         // KV without the copies, so staging needs a compressed format
         const bool staged = host && opt.kv_stage && nslots == 1 && kvf->compressed();
+        if (kv_share) {  // TQLLM_KV_SHARE (the pool is shared, so nothing may rewrite shared pages in place)
+            if (!paged)
+                throw std::runtime_error(staged
+                                             ? "TQLLM_KV_SHARE needs paged KV: --kv-store paged or tiered (given --kv-store " + opt.kv_store +
+                                                 "; the staged --kv-host tail rewrites old KV rows in place, a shared page must never change)"
+                                             : "TQLLM_KV_SHARE needs paged KV: --kv-store paged or tiered (given --kv-store " + opt.kv_store +
+                                                 "; a flat store is one page the whole conversation rewrites)");
+            if (opt.kv_compact > 0) throw std::runtime_error("TQLLM_KV_SHARE is incompatible with --kv-compact: TqCache compaction "
+                                                             "rewrites old KV rows in place, a shared page must never change");
+            std::fprintf(stderr, "tqllm: KV share: on (%s KV, %d slots): a request that shares a kept turn with an idle slot forks "
+                                 "it instead of overwriting it (TQLLM_KV_SHARE)\n", kvs->name(), nslots);
+        }
         KvGeometry g{attn_layers, size_t(kv_row_bytes(true)), size_t(kv_row_bytes(false)), kvs->page(context_),
                      host ? std::max<int64_t>(int64_t(context_) - host, staged ? 2048 : 0) : -1, staged};
         const int64_t npl = (context_ + kvs->page(context_) - 1) / kvs->page(context_);  // logical pages per slot (flat: 1)
