@@ -133,6 +133,26 @@ The serve arm (TQ_L + DFlash2, paged, 32k) answers the request under compute-san
 memcheck with no fault line in the report. The paged tree-verify path is done; the only
 unverified tree-verify corner left is GB10 deferred-commit (`defer`, cc >= 10).
 
+## State export/import on the paged store (fixed 2026-11-28, host verification pending)
+
+The conversation-state path (`Engine::export_state` / `import_state`, the prompt-cache park,
+`share_kept`) was silently broken on the paged store: `kept_blob` / `restore_kept` copied the
+kept KV rows only from the flat per-layer bases (`KvRef.p`), null in a paged store — every
+export carried **zero** KV rows and every import restored none — and `kept_kv_bytes` /
+`state_layout` counted own layers by `k.p`, so the blob sized to drafter-only bytes and the
+import's size checks would have refused any valid blob.
+
+Fix (`c0adb02`): the page table's host copy is kept per slot (`kv_table_h`, swapped with the
+slot in `swap_seq`, filled by the same loop that fills the device table in
+`alloc_seq_state`); a new `kv_kept_rows` copies rows `0 .. snap-1` of every own
+(layer, K / V) — all K pages then all V pages, the blob's exact layout — through the page
+table, in both directions; `kept_kv_bytes` / `state_layout` count a layer when `k.p ||
+k.pages` (a paged export now imports on a flat store of the same model and vice versa).
+Flat copies are byte-for-byte the old ones. Helper verified in the sandbox against a fake
+paged pool (byte-exact export/restore across page boundaries, non-own layers skipped);
+`state_roundtrip` takes `TQLLM_TEST_KV_STORE` so the host can run it on the paged store.
+Host run: the closeout script runs `state_roundtrip` flat + paged at 27B.
+
 ## Scope (design doc, Phase 1)
 
 - Lift the flat-only throw in `qwen35_load.cpp` for `--kv-store paged` / `tiered`.
