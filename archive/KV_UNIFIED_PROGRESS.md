@@ -821,5 +821,35 @@ place and the branch would fork slot 0 directly.
   long system prompt (the `pc_sys` boundary), a branch with a divergent final echo, the
   parent's continuation after the branch (shared pages stay intact), a mid-turn side request
   (decision 1's defer/fork boundary), pool coexistence, and a flag-off A/B arm for the TTFT
-  delta. Content checks ride on deterministic notes (depot arithmetic the model must read
-  from the shared prefix). Run pending.
+  delta. Run pending.
+
+### Host runs 1-2 of the agentic validation (2026-11-28): two test-harness fixes, one fork gap
+
+- **Run 1 failed on a model counting error, not a KV bug.** S1 (the cold first request — no
+  sharing involved yet) answered "42" for "how many notes mention depot 3" (true: 43). The
+  model miscounted 300 lines; a 27B IQ4 does not count lists reliably. Every content check is
+  now a single-fact lookup with a precomputed exact answer — Note 100 -> 100*37%101 = 64,
+  Note 200 -> 27, Note 150 -> 96, Note 45 -> 49, Note 10 depot -> 10%7 = 3, and the four
+  pressure conversations' Note 100 -> 62 / 19 / 69 / 17 (all distinct: the pool test also
+  catches cross-conversation bleed). Same property under test (the branch must have read the
+  notes through the aliased pages), no model flakiness.
+- **Run 2: the OFF arm passed** (S1 TTFT 6.21 s, S3 0.18 s — flat slot reuse re-prefills only
+  the diverged tail, S2 3.16 s; all answers exact, no fork lines). **The ON arm died at
+  start-up**: `tqserve: --kv-store paged: --kv-host is flat-only so far`. Chain: at 3 x 13312
+  the first fit load (weights 14.5 GB + drafter + ~2.6 GB bf16 KV + both engines' buffers)
+  leaves 0.41 GB free, under the 1.21 GB margin (base + 3 x 128 MiB drafter slot reserve);
+  the fit's step-0 answer is a measuring load with ALL KV in host memory, and
+  `alloc_seq_state` refuses any host KV under paged (Phase 1: device-resident). The flat arm
+  absorbs the same shortfall silently (host placement is its whole point), so only the ON arm
+  crashed.
+- **Run-side fix (in the script, no rebuild):** pin `--embed-host on --head-host on` on BOTH
+  arms — the exact placement (same answers, ~2 GB less VRAM, decode cost ~0.3 % per the
+  options doc), which meets the margin at the first load so the KV never moves. This is the
+  documented recipe for a tight 3090 (progress doc, the 16 GB entries) and keeps the A/B
+  fair.
+- **Latent fork gap (parked, own todo):** the fit loop has no paged special case — under
+  `--kv-store paged`, ANY first-load margin shortfall crashes with the confusing flat-only
+  message instead of either skipping the host-KV steps (embeds / head steps still apply) or
+  refusing with an actionable error (smaller `--np` / `--context`, `--embed-host on
+  --head-host on`, or `--kv-store flat`). Fix belongs in `load_fitted.cpp` + the paged
+  guard in `qwen35_load.cpp`.
