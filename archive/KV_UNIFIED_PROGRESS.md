@@ -218,35 +218,45 @@ are read (H2D), and its `pc_*` is unchanged.
 
 Registered beside `qwen35_paged` (`SKIP_RETURN_CODE 77`, no model = skip). 3 slots, context 2048,
 bf16 KV, paged store, `ubatch = 384` (pins the prefill chunk: `NPF = max(NVER, ubatch)`),
-`TQLLM_DEBUG=prefill_path:old` (the standing free-memory-wedge pin), 40-note prompt (~600 tokens,
-`TQLLM_FORK_NOTES`), `snap = (P - 64) / 384 * 384` (mirrors `kept_state_at`, asserted `snap >= 384`
-and `P - snap >= 128`).
+`TQLLM_DEBUG=prefill_path:old` (the standing free-memory-wedge pin), `fit_min_ctx = ctx` (the
+default 4096 makes the slot fitter shrink 3 × 2048 slots to one: `by_ctx = ctx * np / 4096`),
+40-note prompt (~600 tokens, `TQLLM_FORK_NOTES`), `snap = (P - 64) / 384 * 384` (mirrors
+`kept_state_at`, asserted `snap >= 384` and `P - snap >= 128`).
 
-1. **Parent run** (slot 0, prompt A). `TQLLM_KV_DUMP=dumpP` set **around this run only** — the hook is
-   read on every prefill, so the dump catches the parent's cache with no branch activity yet.
-2. Fork refused at a non-kept position (`snap + 7` throws `invalid_argument`, branch untouched).
-3. `fork_state(0, 1, snap)`.
-4. **Branch run** (slot 1, prompt A): resumes at `snap`, prefills only `[snap, P)`, output must equal
-   the parent's run 1 (the recurrent state at the fork equals the linear run's state there; the shared
-   KV rows read back identical).
-5. **Branch run** (slot 1, `A2` = shared prefix through `snap` + a different question): must equal a
+1. **Parent run 1** (slot 0, prompt A) — no dump: its decode writes `[P, P+count)` *after* its
+   prefill, so a dump during this prefill would catch that region unwritten while dumpQ already
+   carries a decode there.
+2. **Parent rerun** (slot 0, prompt A, the dumpP run): `TQLLM_KV_DUMP=dumpP` set **around this run
+   only** — the hook is read on every prefill, so the dump catches the parent's cache with no branch
+   activity yet, `[P, P+count)` already holding run 1's decode rows. Its output must equal run 1's
+   (parent determinism — the precondition for the dump comparison).
+3. Fork refused at a non-kept position (`snap + 7` throws `invalid_argument`, branch untouched).
+4. `fork_state(0, 1, snap)`.
+5. **Branch run** (slot 1, prompt A): resumes at `snap`, prefills only `[snap, P)`, output must equal
+   run 1's (the recurrent state at the fork equals the linear run's state there; the shared KV rows
+   read back identical).
+6. **Branch run** (slot 1, `A2` = shared prefix through `snap` + a different question): must equal a
    **cold** prefill of `A2` in the untouched slot 2 — the branch is healthy and correct on its own tokens.
-6. **Parent run** (slot 0, prompt A): same 384-grid chunk boundaries and same tokens as run 1, so it
-   rewrites `[0, snap)` and `[snap, P)` byte-identically; `[P, ctx)` is never written in either dump.
-   `TQLLM_KV_DUMP=dumpQ` set around this run only.
-7. **Parent run** (slot 0, prompt A, again): the parent is still healthy.
+7. **Parent run** (slot 0, prompt A, the dumpQ run): resumes at `snap` and rewrites `[snap, P)` with
+   the same 384-grid chunks, same tokens, pinned prefill path; `[P, P+count)` still holds the rerun's
+   decode, identical to run 1's. `TQLLM_KV_DUMP=dumpQ` set around this run only.
+8. **Parent run** (slot 0, prompt A, again): the parent is still healthy.
 
-Asserts: parent runs 1 = 6 = 7 token-wise; the dumps are **byte-identical** — the direct corruption
-check: any branch write into the shared `[0, snap)` pages would show up here (a design where both
-dumps postdate the fork could not detect it, since branch and parent rewrite `[0, snap)` identically).
+Asserts: parent runs 1 = 2 = 7 = 8 token-wise; the dumps are **byte-identical** — the direct
+corruption check: any branch write into the shared `[0, snap)` pages would show up here. The regions
+line up between the two dumps: `[0, snap)` never rewritten (shared, read-only), `[snap, P)` rewritten
+identically in runs 2 and 7, `[P, P+count)` the identical greedy decode of the same prompt in both,
+`[P+count, ctx)` never written. (A design where both dumps postdate the fork could not detect branch
+corruption of `[0, snap)`, since branch and parent rewrite that region identically.)
 
 Status: sandbox CPU build + ctest green (the fork itself is CUDA-only — the qwen35 engine compiles
 with `TQLLM_CUDA=ON` only, so the host round-trip below is the verification of the fork path).
-Lesson from the first host run: `test-qwen35-fork` links `CUDA::cudart`, so the sandbox's
-`TQLLM_CUDA=OFF` build never compiles the test file — the host caught two type errors in it
-(a shadowed loop bound, a `vector + vector`). The test is now checked in the sandbox with a
+Lessons from the host runs so far: `test-qwen35-fork` links `CUDA::cudart`, so the sandbox's
+`TQLLM_CUDA=OFF` build never compiles the test file — the first host build caught two type errors in
+it (a shadowed loop bound, a `vector + vector`), and the first host run caught the `fit_min_ctx`
+default (4096) shrinking 3 × 2048 slots to one. The test is now checked in the sandbox with a
 syntax-only `g++ -fsyntax-only` pass over the same include set the CUDA build uses (the public
-headers are backend-neutral and branch on nothing CUDA).
+headers are backend-neutral and branch on nothing CUDA); the fit interaction is host-verified only.
 
 ## Scope (design doc, Phase 1)
 

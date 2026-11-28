@@ -73,20 +73,25 @@ int main() {
         std::cout << "qwen35_fork: prompt " << P << " tokens, kept position " << snap << " (context " << ctx
                   << ", " << ctx / 256 << " pages of 256)\n";
         tqllm::EngineOptions o; o.kv_store = "paged"; o.kv = "bf16"; o.kv_host = 0; o.ubatch = int(chunk);
+        o.fit_min_ctx = ctx;  // the default 4096 makes the slot fitter shrink 3 x 2048 slots to one (ctx * np / 4096)
         tqllm::Model m(model, tokp ? tokp : model, ctx, 3, o);
         const std::string tag = "tqllm_fork_" + std::to_string(::getpid()) + "_";
         const std::string dumpP = (std::filesystem::temp_directory_path() / (tag + "parent_before.bin")).string();
         const std::string dumpQ = (std::filesystem::temp_directory_path() / (tag + "parent_after.bin")).string();
         // The parent's K/V cache around the fork: TQLLM_KV_DUMP is read on every prefill and dumps the active slot's
         // whole cache, so the variable is switched around the parent's runs only (the branch's prefills must not
-        // overwrite a dump).
-        setenv("TQLLM_KV_DUMP", dumpP.c_str(), 1);  // after run 1's prefill: the cache before the fork
-        std::vector<uint32_t> out1 = run(m, 0, A, count);
-        unsetenv("TQLLM_KV_DUMP");
+        // overwrite a dump). dumpP is taken on a SECOND parent run, not the first: the first run's decode writes
+        // [P, P+count) after its prefill, so a dump during the first prefill would diff that region against
+        // unwritten pool memory while dumpQ already carries the second run's identical decode there.
+        std::vector<uint32_t> out1 = run(m, 0, A, count);  // no dump: its decode lands after the prefill
         if (out1.empty()) { std::cout << "qwen35_fork: FAIL: the parent run produced no tokens\n"; return 1; }
         std::cout << "qwen35_fork: parent output (" << out1.size() << " tokens):";
         for (size_t i = 0; i < out1.size(); ++i) std::cout << ' ' << out1[i];
         std::cout << "\n";
+        setenv("TQLLM_KV_DUMP", dumpP.c_str(), 1);  // after run 1b's prefill: the cache before the fork
+        const auto out1b = run(m, 0, A, count);
+        unsetenv("TQLLM_KV_DUMP");
+        if (out1b != out1) { std::cout << "qwen35_fork: FAIL: the parent's rerun on the same prompt differs\n"; return 1; }
         // a position that is not kept must refuse the fork, without touching the branch slot
         try {
             m.fork_state(0, 2, snap + 7);
