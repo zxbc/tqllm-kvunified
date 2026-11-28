@@ -97,6 +97,7 @@ int main() {
             ref = run(mf, p1, count, draft);
         }
         if (ref.empty()) { std::cout << "qwen35_paged: FAIL: the flat run produced no tokens\n"; return 1; }
+        std::cout << "qwen35_paged: flat run OK (" << ref.size() << " tokens)\n";  // a FAIL after this line is the paged run
         if (dump) setenv("TQLLM_KV_DUMP", dpg.c_str(), 1);
         {  // paged: the same prompt must give the same tokens
             tqllm::EngineOptions o; o.kv_store = "paged"; o.kv = kv; o.kv_host = 0; o.ubatch = 1024;
