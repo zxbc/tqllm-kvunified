@@ -853,3 +853,48 @@ place and the branch would fork slot 0 directly.
   refusing with an actionable error (smaller `--np` / `--context`, `--embed-host on
   --head-host on`, or `--kv-store flat`). Fix belongs in `load_fitted.cpp` + the paged
   guard in `qwen35_load.cpp`.
+
+### Host runs 3-4 of the agentic validation (2026-11-28): ON arm passes end to end; S6's overlap still untested
+
+- **Run 3: the ON arm hung at S6.** S6 is the only scenario that puts two slots in
+  generation at once — the first execution of the batched two-slot decode step
+  (`dflash_step` -> `tree_step_batch`, paged + tree + drafter; every scenario before it,
+  and the whole closeout A/B at np=1, ran one slot at a time). GPU ~0 %, VRAM loaded,
+  no progress for 5+ minutes; the user killed it. Unreproduced since — and not yet
+  cleanly reproduced by design (below). Watchdog added (180 s: nvidia-smi + gdb thread
+  stacks + log tail), `TQLLM_DEBUG=park,steps` on both arms.
+- **Run 4: the ON arm passed everything.** S1 6.48 s (A1=64); S2 in place 0.20 s;
+  S3 forked — `slot 1 forks slot 0's conversation at 5610` = the a1 turn anchor
+  (S3's shape echoes a1alt, a divergent reply: fork at the start of the divergent
+  message, exactly the designed "guaranteed fork"), TTFT 3.43 s (suffix prefill);
+  S4 in place 0.19 s with the right answer (the parent's pages survived the fork);
+  SA forked slot 1 at 4096 (the system boundary, the pc_sys path), 3.27 s; S6 main
+  in place 0.19 s / 3.16 s at ~200 tok/s; P1-P4 3.76/3.65/3.18/3.18 s with 62/19/69/17
+  (all four distinct — no cross-conversation bleed); VRAM flat at 22396-22406 MB across
+  the whole run; pool line "156 device pages (52 per context), 0 free". Every content
+  check exact on both arms.
+- **Run 4's S6 did not test the scenario.** Main finished in 3.16 s; the side request
+  landed at t=5 s (the script's sleep) — no overlap, so the batched two-slot step never
+  ran and run 3's hang remains unexplained. The side request's fork was refused and it
+  fell back to a scratch prefill (TTFT 4.02 s).
+- **The S6 side fork refusal: the park byte budget.** A fork into a slot that already
+  holds a conversation must first park that conversation's kept state
+  (`fork_state`, qwen35_forward.cpp:2166-2176), and a conversation's kept blob is ~1 GB
+  (KV rows up to the snap + the drafter ring + the recurrent state) — over the 512 MiB
+  `--prompt-park-mb` budget, so the park refuses (`Put::NoRoom`/`Refused`) and the fork
+  dies with "no room in the park for the branch's kept state". Refusals recover with a
+  scratch prefill, but they defeat the test. Run 5 raises it to 4096 (host RAM; up to
+  three conversations park at once, ~1 GB each).
+- **Run 5 changes:** `--prompt-park-mb 4096` (and the park-line assertion no longer
+  hard-codes the budget); S6 `sleep 5` -> `sleep 1.5` so the side request lands
+  mid-generation (main: TTFT 0.19 s + ~3 s of 600 tokens — the side now lands ~400
+  tokens from the end, which is the scenario: the concurrent batched step, the path that
+  hung in run 3); the watchdog fires on either S6 request, not just the main; a new
+  assertion greps on.log for `bstep segs 2` (the batched step actually happened); a fork
+  refusal now prints its reason line before the die.
+- **Open question (the admit lines will settle it):** the OFF arm's S2 TTFT is a full
+  prefill (3.16/3.18 s in runs 2 and 4) while its S3 (same shape, same stored
+  conversation shape) resumes in ~0.18 s. `admit key ... reuse X of Y` lines from
+  `~/kvunify/agentic-logs/{on,off}.log` show each admission's computed reuse; if the
+  reuse is 4096 but the TTFT is still a full prefill, the flat path is ignoring the
+  admitted reuse (an admission/engine mismatch worth a bug).
