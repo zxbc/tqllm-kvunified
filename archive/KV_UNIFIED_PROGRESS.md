@@ -5,11 +5,11 @@ Work log for the branch-sharing KV cache port: Phase 0 (refcounted pool pages + 
 Companion to the design doc in `archive/` (do not reference its file name from build/source files;
 `test_archive_not_referenced` fails on such references).
 
-Status: 2026-11-28 — **Phase 2 (fork at the kept-turn boundary) implemented, pending
-host verification** (sandbox CPU build + ctest green; the qwen35 engine compiles only with
-`TQLLM_CUDA=ON`, so the fork path itself is verified by the host round-trip). Phase 0
-(refcounted pages + `fork_from` in `src/kv`; verified in the sandbox) and **Phase 1
-COMPLETE.** All four increments VERIFIED on the host. Round-trip 10: build PASS, no-model
+Status: 2026-11-28 — **Phase 2 (fork at the kept-turn boundary) COMPLETE, host-verified**
+(`qwen35_fork`: branch continuation identical to the parent's output, the branch's own tail = a
+cold prefill, a non-kept fork refused, the parent's output and K/V cache unchanged around the
+fork). Phase 0 (refcounted pages + `fork_from` in `src/kv`; verified in the sandbox) and
+**Phase 1 COMPLETE.** All four increments VERIFIED on the host. Round-trip 10: build PASS, no-model
 ctest 11/11, `state_roundtrip` PASS, `qwen35_paged` PASS for **all nine formats** (bf16,
 tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v, q8/tcq2, tcq3/tcq2, q8k-turbo3v), paged
 tqserve starts. Every registered KV format now runs paged, byte-identical to flat.
@@ -172,7 +172,7 @@ state 906 positions / 203.438 MB (identical blob size across stores: the layout 
 store-agnostic), slot 1 reused 906 of 979 prompt tokens, turn 2 **identical** to slot 0's.
 Paged conversation state now round-trips end to end.
 
-## Phase 2 — fork at the kept-turn boundary (implemented 2026-11-28, pending host verification)
+## Phase 2 — fork at the kept-turn boundary (complete 2026-11-28, host-verified)
 
 `Engine::fork_state(parent_slot, branch_slot, pos)` — fork a conversation from the parent slot into an
 idle branch slot at a kept-turn boundary: the branch shares the parent's KV pages (Phase 0 `fork_from`)
@@ -249,14 +249,23 @@ identically in runs 2 and 7, `[P, P+count)` the identical greedy decode of the s
 `[P+count, ctx)` never written. (A design where both dumps postdate the fork could not detect branch
 corruption of `[0, snap)`, since branch and parent rewrite that region identically.)
 
-Status: sandbox CPU build + ctest green (the fork itself is CUDA-only — the qwen35 engine compiles
-with `TQLLM_CUDA=ON` only, so the host round-trip below is the verification of the fork path).
-Lessons from the host runs so far: `test-qwen35-fork` links `CUDA::cudart`, so the sandbox's
-`TQLLM_CUDA=OFF` build never compiles the test file — the first host build caught two type errors in
-it (a shadowed loop bound, a `vector + vector`), and the first host run caught the `fit_min_ctx`
-default (4096) shrinking 3 × 2048 slots to one. The test is now checked in the sandbox with a
-syntax-only `g++ -fsyntax-only` pass over the same include set the CUDA build uses (the public
-headers are backend-neutral and branch on nothing CUDA); the fit interaction is host-verified only.
+Host-verified (2026-11-28, `kv-unified-fork.sh`): no-model cset 12/12, `state_roundtrip` flat and
+paged (the `pc_copy_dir` regression), `qwen35_paged` bf16, and `test-qwen35-fork` — 606-token
+prompt, fork at 384: the branch's continuation of the parent's prompt is identical to the parent's
+output, the branch's own tail equals a cold prefill in a fresh slot, a fork at `snap + 7` is refused
+("kept: snap 384"), the parent's output is unchanged after the fork and the branch's runs, and the
+parent's K/V cache is byte-identical before and after. **Phase 2 complete** — the engine half of
+the branch-sharing win is in; the scheduler side (fork instead of copy on admission, Phase 3 of
+the design doc) builds on it.
+
+Host-run notes (three test fixes found by the round-trips, all in the test, none in the engine):
+the sandbox's `TQLLM_CUDA=OFF` build never compiles `test-qwen35-fork` (it links `CUDA::cudart`),
+so the first host build caught two type errors in it (a shadowed loop bound, a `vector + vector`);
+the first host run caught the `fit_min_ctx` default (4096) shrinking 3 × 2048 slots to one; and
+the dumpP timing (a prefill dump misses the run's own decode of `[P, P+count)` — taken on a
+dedicated second parent run instead). The test is now checked in the sandbox with a syntax-only
+`g++ -fsyntax-only` pass over the same include set the CUDA build uses (the public headers are
+backend-neutral and branch on nothing CUDA); the fit interaction is host-verified only.
 
 ## Scope (design doc, Phase 1)
 
