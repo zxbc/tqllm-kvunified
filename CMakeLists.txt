@@ -469,6 +469,13 @@ if(TQLLM_CUDA)
   target_link_libraries(test-qwen35-paged PRIVATE tqllm tqjinja CUDA::cudart)
   add_test(NAME qwen35_paged COMMAND test-qwen35-paged)
   set_tests_properties(qwen35_paged PROPERTIES SKIP_RETURN_CODE 77)
+  # fork at the kept-turn boundary (KV-unified port, Phase 2): a branch forked from the parent at a kept position
+  # shares its KV pages and takes its recurrent state, so its first request prefills only its own suffix
+  add_executable(test-qwen35-fork tests/qwen35_fork.cpp)
+  target_include_directories(test-qwen35-fork PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test-qwen35-fork PRIVATE tqllm tqjinja CUDA::cudart)
+  add_test(NAME qwen35_fork COMMAND test-qwen35-fork)
+  set_tests_properties(qwen35_fork PROPERTIES SKIP_RETURN_CODE 77)
   # paged KV vs flat KV, direct decode path (Phase 1 follow-up): step() / attn_split_k on TQ3_4S / BF16
   # weights (the spec path never reaches it) — same tokens, plus the paged-vs-flat decode tok/s
   add_executable(test-qwen35-paged-decode tests/qwen35_paged_decode.cpp)
