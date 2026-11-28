@@ -526,6 +526,7 @@ void Qwen35Engine::swap_seq(SeqState & s) {
     std::swap(key_cache, s.key_cache);
     std::swap(value_cache, s.value_cache);
     std::swap(kv_pages, s.kv_pages);
+    std::swap(kv_table_h, s.kv_table_h);
     std::swap(conv_state, s.conv_state);
     std::swap(rec_state, s.rec_state);
     std::swap(dfl_kc, s.dfl_kc);
@@ -1904,13 +1905,13 @@ uint32_t Qwen35Engine::park_best(const std::vector<uint32_t> & prompt, uint64_t 
 size_t Qwen35Engine::kept_kv_bytes(uint32_t snap) const {
     const size_t kr = size_t(kv_row_bytes(true)) * snap, vr = size_t(kv_row_bytes(false)) * snap;
     size_t need = 2 * dfl_park_bytes(snap) * dfl_kc.size();
-    for (const auto & k : key_cache) need += k.p ? kr + vr : 0;
+    for (const auto & k : key_cache) need += (k.p || k.pages) ? kr + vr : 0;
     return need;
 }
 
 std::string Qwen35Engine::state_layout(uint32_t snap) const {
     std::error_code ec; const auto bytes = std::filesystem::file_size(model_path_, ec);
-    const size_t attn = size_t(std::count_if(key_cache.begin(), key_cache.end(), [](const KvRef & k) { return k.p != nullptr; }));
+    const size_t attn = size_t(std::count_if(key_cache.begin(), key_cache.end(), [](const KvRef & k) { return k.p != nullptr || k.pages != nullptr; }));
     const size_t nl = conv_state.size() / NSLOT;
     return "fmt=q35state1|engine=qwen35|model=" + std::filesystem::path(model_path_).filename().string() + ":" + (ec ? std::string("?") : std::to_string(bytes)) +
            "|rank=" + std::to_string(tp_ ? tp_->rank() : 0) + "/" + std::to_string(tp_ ? tp_->world() : 1) +
@@ -1929,11 +1930,50 @@ std::string Qwen35Engine::lora_layout() const {
     return t;
 }
 
+// The kept KV rows of the active slot, laid out as kept_blob wants (layer by layer: the K rows then the V rows of
+// each own attention layer). Flat: one copy per (layer, K / V). Paged: the rows of each touched logical page, taken
+// from the page's device pointer in the host copy of the page table (kv_table_h) — the pool pages themselves are
+// never relocated, so the table is valid for the store's life (a --kv-host store would break it; paged refuses one).
+char * Qwen35Engine::kv_kept_rows(char * h, uint32_t snap, bool to_host) {
+    const size_t krow = size_t(kv_row_bytes(true)), vrow = size_t(kv_row_bytes(false));
+    const size_t kr = krow * snap, vr = vrow * snap;
+    const int64_t pr = kv_pages.p ? kv_seq->page() : 0;  // paged: rows per page (0: the flat store)
+    const int64_t npl = pr ? (int64_t(context_) + pr - 1) / pr : 0;
+    for (size_t a = 0, ai = 0; a < key_cache.size(); ++a) {
+        if (key_cache[a].p) {
+            if (to_host) {
+                ck(cudaMemcpyAsync(h, key_cache[a].p, kr, cudaMemcpyDeviceToHost, stream)), h += kr;
+                ck(cudaMemcpyAsync(h, value_cache[a].p, vr, cudaMemcpyDeviceToHost, stream)), h += vr;
+            } else {
+                ck(cudaMemcpyAsync(key_cache[a].p, h, kr, cudaMemcpyHostToDevice, stream)), h += kr;
+                ck(cudaMemcpyAsync(value_cache[a].p, h, vr, cudaMemcpyHostToDevice, stream)), h += vr;
+            }
+        } else if (key_cache[a].pages) {  // paged: all K pages first, then all V pages (ai counts the own layers, as at load)
+            const int64_t * kt = kv_table_h.data() + size_t(ai) * 2 * npl, * vt = kt + npl;
+            for (int64_t p = 0; p * pr < int64_t(snap); ++p) {
+                const size_t rows = std::min<size_t>(size_t(pr), size_t(snap) - size_t(p) * size_t(pr));
+                const void * s = reinterpret_cast<const void *>(static_cast<uintptr_t>(kt[p]));
+                if (to_host) ck(cudaMemcpyAsync(h, s, rows * krow, cudaMemcpyDeviceToHost, stream));
+                else ck(cudaMemcpyAsync(const_cast<void *>(s), h, rows * krow, cudaMemcpyHostToDevice, stream));
+                h += rows * krow;
+            }
+            for (int64_t p = 0; p * pr < int64_t(snap); ++p) {
+                const size_t rows = std::min<size_t>(size_t(pr), size_t(snap) - size_t(p) * size_t(pr));
+                const void * s = reinterpret_cast<const void *>(static_cast<uintptr_t>(vt[p]));
+                if (to_host) ck(cudaMemcpyAsync(h, s, rows * vrow, cudaMemcpyDeviceToHost, stream));
+                else ck(cudaMemcpyAsync(const_cast<void *>(s), h, rows * vrow, cudaMemcpyHostToDevice, stream));
+                h += rows * vrow;
+            }
+            ++ai;
+        }
+    }
+    return h;
+}
+
 std::unique_ptr<StateBlob> Qwen35Engine::kept_blob(bool move_state, bool sys) {
     const uint32_t pc_snap = sys ? this->pc_sys : this->pc_snap;  // the positions this blob keeps
     auto & pc_host = sys ? pc_sys_host : this->pc_host;
     if (!pc_conv || !pc_snap || !pc_host || pc_seq.size() < pc_snap) return nullptr;
-    const size_t kr = size_t(kv_row_bytes(true)) * pc_snap, vr = size_t(kv_row_bytes(false)) * pc_snap;
     const size_t db = dfl_park_bytes(pc_snap), need = kept_kv_bytes(pc_snap);
     // a pooled buffer of a dropped state (smallest that fits), else a new one (the pool keeps no more buffers than states)
     auto & pool = *park_pool_;
@@ -1942,12 +1982,8 @@ std::unique_ptr<StateBlob> Qwen35Engine::kept_blob(bool move_state, bool sys) {
     ParkBuf kb;
     if (pick < pool.size()) { kb = std::move(pool[pick]); pool.erase(pool.begin() + long(pick)); }
     else { if (!pool.empty()) pool.erase(pool.begin()); kb = {need, std::make_unique<HostBuf>(need)}; }
-    auto * h = static_cast<char *>(kb.buf->p);
-    for (size_t a = 0; a < key_cache.size(); ++a) {
-        if (!key_cache[a].p) continue;
-        ck(cudaMemcpyAsync(h, key_cache[a].p, kr, cudaMemcpyDeviceToHost, stream)), h += kr;
-        ck(cudaMemcpyAsync(h, value_cache[a].p, vr, cudaMemcpyDeviceToHost, stream)), h += vr;
-    }
+    char * h = static_cast<char *>(kb.buf->p);
+    kv_kept_rows(h, pc_snap, true);
     for (size_t l = 0; db && l < dfl_kc.size(); ++l) {  // the drafter's cache, so a resumed conversation drafts as before
         ck(cudaMemcpyAsync(h, dfl_kc[l].p, db, cudaMemcpyDeviceToHost, stream)), h += db;
         ck(cudaMemcpyAsync(h, dfl_vc[l].p, db, cudaMemcpyDeviceToHost, stream)), h += db;
@@ -1973,15 +2009,10 @@ std::unique_ptr<StateBlob> Qwen35Engine::kept_blob(bool move_state, bool sys) {
 
 void Qwen35Engine::restore_kept(StateBlob & b, bool take_state) {
     const uint32_t snap = b.meta.positions;
-    const size_t kr = size_t(kv_row_bytes(true)) * snap, vr = size_t(kv_row_bytes(false)) * snap;
-    const auto * h = static_cast<const char *>(b.parts[0].data.get());
+    char * h = const_cast<char *>(static_cast<const char *>(b.parts[0].data.get()));
     if (pend_k) set_pending(0);
     qsa.plan.unkeyed(0);  // token keys are not parked: the resumed rows stay dense
-    for (size_t a = 0; a < key_cache.size(); ++a) {
-        if (!key_cache[a].p) continue;
-        ck(cudaMemcpyAsync(key_cache[a].p, h, kr, cudaMemcpyHostToDevice, stream)), h += kr;
-        ck(cudaMemcpyAsync(value_cache[a].p, h, vr, cudaMemcpyHostToDevice, stream)), h += vr;
-    }
+    kv_kept_rows(h, snap, false);
     const size_t db = dfl_park_bytes(snap);
     for (size_t l = 0; db && l < dfl_kc.size(); ++l) {
         ck(cudaMemcpyAsync(dfl_kc[l].p, h, db, cudaMemcpyHostToDevice, stream)), h += db;

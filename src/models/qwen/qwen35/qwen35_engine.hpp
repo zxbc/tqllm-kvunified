@@ -364,6 +364,10 @@ private:
     size_t kept_kv_bytes(uint32_t snap) const;
     std::unique_ptr<StateBlob> kept_blob(bool move_state, bool sys = false);  // the active slot's kept state (sys: the system-message one); move_state: pc_host goes into it
     void restore_kept(StateBlob & b, bool take_state);       // into the active slot; take_state: its pc_host part is taken back
+    // the kept KV rows (0 .. snap-1) of every own attention layer, layer by layer — the K rows then the V rows of
+    // each layer, the blob's layout: flat: one copy per (layer, K / V); paged: page by page through the host copy of
+    // the page table. h advances past them; returns it. to_host: export, else restore.
+    char * kv_kept_rows(char * h, uint32_t snap, bool to_host);
     void park_init(int slots);
     void park_out();
     void park_swap(const std::vector<uint32_t> & prompt);
@@ -374,6 +378,7 @@ private:
     cusolverDnHandle_t solver{};
     std::vector<KvRef> key_cache, value_cache;
     Buf kv_pages;  // paged store: device pointer per logical page of each own (layer, K / V); empty when flat
+    std::vector<int64_t> kv_table_h;  // paged: the host copy of that table; kept_blob / restore_kept address rows from it
     // QSA (qwen35_qsa.cuh): sparse attention of verify rows past `from` keys when the file carries indexers. One slot,
     // BF16 KV, two-part verify attention; anything else stays dense (qsa_setup logs why).
     struct QsaLayer {
@@ -677,6 +682,7 @@ private:
         std::unique_ptr<KvStore> kv_seq;
         std::vector<KvRef> key_cache, value_cache;
         Buf kv_pages;  // paged store: device pointer per logical page of each own (layer, K / V); empty when flat
+        std::vector<int64_t> kv_table_h;  // paged: the host copy of that table; kept_blob / restore_kept address rows from it
         std::vector<Buf> conv_state, rec_state, dfl_kc, dfl_vc;
         cudaGraphExec_t dfl_graph = nullptr;
         int cur = 0;

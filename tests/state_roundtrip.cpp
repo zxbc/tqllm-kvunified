@@ -1,7 +1,8 @@
 // A kept conversation state through the blob (Engine::export_state / import_state, src/kv/conversation_state.hpp): turn 1
 // on slot 0, its state exported and imported into slot 1, turn 2 there must reuse it and give the same tokens as turn 2
 // on slot 0, which kept its own state. Model test: TQLLM_TEST_MODEL (a .tqfn manifest or a qwen35 GGUF),
-// TQLLM_TEST_TOKENIZER (optional: the model file); skipped without them (exit 77).
+// TQLLM_TEST_TOKENIZER (optional: the model file); TQLLM_TEST_KV_STORE (optional: the EngineOptions.kv_store,
+// default flat — "paged" runs the state path on the paged store); skipped without the model (exit 77).
 // Across processes (nothing in the blob may point at the exporting process): `--save DIR` writes the blob and turn 2's
 // tokens, `--load DIR` (a fresh process) imports the blob into slot 1 and checks turn 2 there.
 #include "tqllm/model.hpp"
@@ -37,7 +38,9 @@ int main(int argc, char ** argv) {
         const auto p1 = tok.encode(turn1);
         const uint32_t count = 48;
         tqllm::EngineOptions o; o.prompt_cache = true;
+        if (const char * ks = std::getenv("TQLLM_TEST_KV_STORE")) o.kv_store = ks;
         tqllm::Model m(model, tokp ? tokp : model, 8192, 2, o);
+        std::cout << "state_roundtrip: kv store " << (o.kv_store.empty() ? "flat" : o.kv_store) << "\n";
         auto turn2 = [&](const std::vector<uint32_t> & out1) {
             std::vector<uint32_t> p2 = p1;
             p2.insert(p2.end(), out1.begin(), out1.end());
