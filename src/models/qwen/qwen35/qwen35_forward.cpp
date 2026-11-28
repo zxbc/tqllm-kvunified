@@ -225,11 +225,9 @@ void Qwen35Engine::cmp_upload() {
     ck(cudaMemcpyAsync(d_stage_off.p, off, sizeof(off), cudaMemcpyHostToDevice, stream));
 }
 
-void Qwen35Engine::pc_copy(bool save, int which) {  // recurrent state of slot cur <-> pc_host / pc_sys_host / pc_anchor_host
+void Qwen35Engine::pc_copy_dir(const HostBuf & buf, bool save) {
     const size_t cb = conv_bytes(), rb = rec_bytes(), nl = conv_state.size() / NSLOT;
-    auto & buf = which == pc_system ? pc_sys_host : which == pc_turn ? pc_anchor_host : pc_host;
-    if (!buf) buf = std::make_unique<HostBuf>(nl * (cb + rb));
-    auto * h = static_cast<char *>(buf->p);
+    auto * h = static_cast<char *>(buf.p);
     for (uint32_t l = 0; l < nl; ++l, h += cb + rb) {
         if (!conv_state[size_t(l) * NSLOT].p) continue;  // another rank's layer (--split layer)
         ck(cudaMemcpyAsync(save ? h : static_cast<void *>(conv_slot(l, cur)), save ? static_cast<void *>(conv_slot(l, cur)) : h,
@@ -237,6 +235,13 @@ void Qwen35Engine::pc_copy(bool save, int which) {  // recurrent state of slot c
         ck(cudaMemcpyAsync(save ? h + cb : static_cast<void *>(rec_buf(l)), save ? static_cast<void *>(rec_buf(l)) : h + cb,
                            rb, cudaMemcpyDefault, stream));
     }
+}
+
+void Qwen35Engine::pc_copy(bool save, int which) {  // recurrent state of slot cur <-> pc_host / pc_sys_host / pc_anchor_host
+    const size_t cb = conv_bytes(), rb = rec_bytes(), nl = conv_state.size() / NSLOT;
+    auto & buf = which == pc_system ? pc_sys_host : which == pc_turn ? pc_anchor_host : pc_host;
+    if (!buf) buf = std::make_unique<HostBuf>(nl * (cb + rb));
+    pc_copy_dir(*buf, save);
 }
 
 uint32_t Qwen35Engine::pc_match(const std::vector<uint32_t> & prompt) {
@@ -2117,6 +2122,65 @@ std::string Qwen35Engine::import_state(int slot, const StateBlob & blob) {
     restore_kept(copy, false);
     pc_conv = ++conv_clock;
     return {};
+}
+
+// Fork the parent slot's conversation into the idle branch slot at the parent's kept position pos: the branch's
+// store takes the parent's pages [0, pos) by aliasing (the partial page holding pos as one private copy), and the
+// recurrent state at pos is the parent's kept host copy, so the branch's first request resumes at pos through the
+// normal pc_match and prefills only its own suffix. No KV of the shared prefix is re-copied and the parent's pages
+// are never touched (a page with a second owner is immutable). All checks that can fail run before anything is
+// mutated; a failed fork unprotects the parent and leaves both slots as it found them (except the branch's fresh
+// store, which the fork replaces either way).
+void Qwen35Engine::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
+    if (parent_slot < 0 || parent_slot >= nslots || branch_slot < 0 || branch_slot >= nslots)
+        throw std::out_of_range("fork_state: slot out of range");
+    if (parent_slot == branch_slot) throw std::invalid_argument("fork_state: the parent and the branch must be different slots");
+    if (pos == 0) throw std::invalid_argument("fork_state: the fork position must be a kept position past 0");
+    select_slot(parent_slot);
+    if (kv_seq->page() >= context_) throw std::runtime_error("fork_state needs a paged KV store (--kv-store paged or tiered)");
+    // the parent's kept recurrent state at pos: the fork may only take a kept position (its state has a host copy)
+    const HostBuf * src = nullptr;
+    int which = pc_last;
+    if (pos == pc_snap && pc_host) src = pc_host.get(), which = pc_last;
+    else if (pos == pc_sys && pc_sys_host) src = pc_sys_host.get(), which = pc_system;
+    else if (pos == pc_anchor && pc_anchor_host) src = pc_anchor_host.get(), which = pc_turn;
+    else
+        throw std::invalid_argument("fork_state: position " + std::to_string(pos) + " of slot " + std::to_string(parent_slot) +
+                                    " is not a kept state (kept: snap " + std::to_string(pc_snap) + (pc_host ? "" : ", no state") +
+                                    ", system " + std::to_string(pc_sys) + (pc_sys_host ? "" : ", no state") +
+                                    ", anchor " + std::to_string(pc_anchor) + (pc_anchor_host ? "" : ", no state") + ")");
+    // the parent's store and sequence: valid after the swap below (the store object moves to the park, not away)
+    KvStore & parent = *kv_seq;
+    const std::vector<uint32_t> seq = pc_seq;
+    select_slot(branch_slot);
+    if (!gen.done) throw std::runtime_error("fork_state: the branch slot has a running request");
+    // the branch's fresh store gives its pages back to the pool first: the pool is sized for the slots
+    // (nslots x the context), so the fork reuses the idle slot's pages instead of growing the pool
+    kv_seq.reset();
+    parent.protect(true);  // its pages are shared from here on: an offload would lose the branch's rows
+    auto forked = kv_store_policy(opt.kv_store)->make(*kv_pool, context_);
+    if (!forked->fork_from(parent, pos)) {
+        parent.protect(false);
+        throw std::runtime_error("fork_state: no free pool page for the fork (the partial page holding " + std::to_string(pos) + ")");
+    }
+    if (!forked->reserve(context_)) {
+        parent.protect(false);
+        throw std::runtime_error("fork_state: out of memory reserving the branch's pages");
+    }
+    kv_seq = std::move(forked);
+    fill_kv_pages();  // the kernels read the branch's pages through its own table (aliased ids, not the parent's layout)
+    // the recurrent state at pos, host -> device, into the branch's buffers (pc_copy(false) re-aimed at the fork)
+    pc_copy_dir(*src, false);
+    // the branch keeps the state as its own kept state at pos, so its first request resumes there and the state
+    // parks like any other conversation's
+    pc_live = false;
+    pc_snap = pc_sys = pc_anchor = 0;
+    pc_seq = seq;
+    pc_conv = ++conv_clock;  // a new conversation of its own
+    if (which == pc_system) pc_sys = pos;
+    else if (which == pc_turn) pc_anchor = pos;
+    else pc_snap = pos;
+    pc_copy(true, which);
 }
 
 // another box's request for the kept state that serves `prompt` best: a slot's (its snapshot, not a live state: a fetched

@@ -131,6 +131,14 @@ struct Engine {
     virtual std::string adopt_state(StateBlob blob) { (void) blob; return "this engine does not adopt conversation states"; }
     // the fetching box confirmed the transfer: drop this box's parked copy of the conversation
     virtual void release_state(uint64_t conv) { (void) conv; }
+    // Fork the conversation of `parent_slot` into the idle `branch_slot` at the parent's kept position `pos`: the
+    // branch shares the parent's KV pages (a paged store) and takes its recurrent state, so the branch's first
+    // request prefills only its own suffix past `pos`. `pos` must be one of the parent's kept positions
+    // (qwen35: pc_snap / pc_anchor / pc_sys). Default: not supported.
+    virtual void fork_state(int parent_slot, int branch_slot, uint32_t pos) {
+        (void) parent_slot, (void) branch_slot, (void) pos;
+        throw std::runtime_error("this engine does not fork conversation state");
+    }
     virtual const float * logits() const { return nullptr; }  // device, [vocab] FP32, valid after a sampling step
     virtual const float * verify_logits() const { return nullptr; }  // device, [n][vocab] FP32 of the last verify
     virtual void set_full_logits(bool) {}  // verify computes every logit (int8 head) instead of the two-stage top-16

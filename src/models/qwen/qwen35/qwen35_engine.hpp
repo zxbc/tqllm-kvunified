@@ -211,6 +211,10 @@ public:
     void pc_drop() { pc_live = false, pc_snap = 0, pc_sys = 0, pc_anchor = 0; }
     enum PcBuf { pc_last = 0, pc_system = 1, pc_turn = 2 };  // pc_host, pc_sys_host, pc_anchor_host
     void pc_copy(bool save, int which = pc_last);
+    // the active slot's recurrent state (conv_slot(l, cur) + rec_buf(l) of every own layer) in one host buffer,
+    // [layer][conv | rec]: save copies device -> buffer, restore the other way. pc_copy names the slot's own kept-state
+    // buffers; fork_state feeds a parent's kept buffer into the branch slot
+    void pc_copy_dir(const HostBuf & buf, bool save);
     // cache positions of prompt that can be kept (the recurrent state is set to match); the rest is prefilled
     uint32_t pc_match(const std::vector<uint32_t> & prompt);
     // prompt tokens slot s would keep (no state change): the scheduler sends an agent's next turn to its slot
@@ -577,6 +581,11 @@ private:
 
     // Per-sequence KV and Gated DeltaNet state of the active slot.
     void alloc_seq_state();
+
+    // The active slot's paged page table ([own attention layer][side K | V][logical page] -> device page pointer),
+    // rebuilt from its store: at load (alloc_seq_state) and after fork_state swaps in the branch's forked store.
+    // Flat stores keep one page per slot and the kernels read base() directly.
+    void fill_kv_pages();
 
     // All K/V cache bytes in position order, flat and paged alike (TQLLM_KV_DUMP byte-compares the two runs).
     void kv_dump(const char * path);
@@ -1714,6 +1723,9 @@ public:
     bool has_drafter() const override { return dfl.present; }
     bool native_mtp() const override { return opt.native_mtp && mtp.present && !dfl.present; }  // MTP only (no -md)
     void select_slot(int s) override;
+    // fork the parent slot's conversation into the idle branch slot at the parent's kept position (qwen35_forward.cpp):
+    // the branch shares the parent's KV pages, takes its recurrent state and prefills only its own suffix
+    void fork_state(int parent_slot, int branch_slot, uint32_t pos) override;
     // the slot's kept state (the prompt park's parts) as a conversation state blob, and back into a slot (qwen35_forward.cpp)
     std::unique_ptr<StateBlob> export_state(int slot) override;
     std::string import_state(int slot, const StateBlob & blob) override;

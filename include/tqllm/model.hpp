@@ -84,6 +84,10 @@ public:
     std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity);
     std::string adopt_state(StateBlob blob);
     void release_state(uint64_t conv);
+    // Fork the conversation of slot `parent_slot` into the idle slot `branch_slot` at the parent's kept position `pos`
+    // (Engine::fork_state): the branch shares the parent's KV pages and takes its recurrent state, so its first
+    // request prefills only its own suffix past `pos`
+    void fork_state(int parent_slot, int branch_slot, uint32_t pos);
     // while idle: prefill what the slot's next prompt is expected to begin with (Engine::prefill_ahead); true: prefilled
     bool prefill_ahead(int slot, const std::vector<uint32_t> & prefix);
     // Drafter target features [P][nf * hidden] (BF16 bits) of every position of `tokens` (prefilled from 0); returns nf.

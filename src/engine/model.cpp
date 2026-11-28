@@ -86,6 +86,9 @@ std::string Model::import_state(int slot, const StateBlob & blob) { return impl_
 std::unique_ptr<StateBlob> Model::export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) { return impl_->e->export_state_for(prompt, entity); }
 std::string Model::adopt_state(StateBlob blob) { return impl_->e->adopt_state(std::move(blob)); }
 void Model::release_state(uint64_t conv) { impl_->e->release_state(conv); }
+void Model::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
+    impl_->e->fork_state(parent_slot, branch_slot, pos);
+}
 bool Model::prefill_ahead(int slot, const std::vector<uint32_t> & prefix) { return impl_->e->prefill_ahead(slot, prefix); }
 int Model::drafter_features(const std::vector<uint32_t> & tokens, std::vector<uint16_t> & feats) {
     return impl_->e->drafter_features(tokens, feats);

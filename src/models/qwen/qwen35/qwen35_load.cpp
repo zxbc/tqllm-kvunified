@@ -513,36 +513,48 @@ void Qwen35Engine::alloc_seq_state() {
     }
     kv_seq = kvs->make(*kv_pool, context_);
     if (!kv_seq->reserve(context_)) throw std::runtime_error("out of memory");
-    const int64_t npl = (context_ + kv_seq->page() - 1) / kv_seq->page();  // logical pages this slot takes
-    if (paged) {  // device page pointer per logical page, per own (layer, K / V); the store keeps every page (no
-                  // truncate / offload) and with --kv-host 0 none leaves the device, so the table outlives the load
-        kv_pages = Buf(size_t(attn_layers) * 2 * npl * sizeof(int64_t));
-    }
-    kv_table_h.assign(paged ? size_t(attn_layers) * 2 * npl : 0, 0);  // kept host-side: kept_blob / restore_kept address rows from it
-    const int32_t * dtab = paged ? kv_seq->device_table().data() : nullptr;
     // indexed by every attention / recurrent layer; another rank's layers (--split layer) get empty entries
     for (uint32_t l = 0, a = 0; l < cfg.layers; ++l) {
         const bool own = lr_.owns(l);
         if (cfg.full[l]) {
-            KvRef kr{own ? kv_seq->base(int(a), true) : nullptr};
-            KvRef vr{own ? kv_seq->base(int(a), false) : nullptr};
-            if (own && paged) {
-                int64_t * t = kv_table_h.data() + size_t(a) * 2 * npl;
-                for (int64_t lp = 0; lp < npl; ++lp) {
-                    const int32_t id = dtab[lp];
-                    if (id < 0) throw std::runtime_error("paged KV: a page is not device-resident");
-                    t[lp] = (int64_t)kv_pool->page_ptr(KvTier::device, int(a), true, id);
-                    t[npl + lp] = (int64_t)kv_pool->page_ptr(KvTier::device, int(a), false, id);
-                }
-                kr.pages = kv_pages.as<int64_t>() + size_t(a) * 2 * npl, vr.pages = kr.pages + npl;
-            }
-            key_cache.push_back(kr);
-            value_cache.push_back(vr);
+            key_cache.push_back(KvRef{own ? kv_seq->base(int(a), true) : nullptr});
+            value_cache.push_back(KvRef{own ? kv_seq->base(int(a), false) : nullptr});
             a += own ? 1 : 0;
         } else {
             for (int sl = 0; sl < NSLOT; ++sl) conv_state.emplace_back(own ? size_t(cfg.conv_k - 1) * (2 * lk + lv) * 2 : 0);
             rec_state.emplace_back(own ? rec_bytes() : 0);  // one buffer, updated in place (see gdn_whole)
         }
+    }
+    fill_kv_pages();
+}
+
+void Qwen35Engine::fill_kv_pages() {
+    const int64_t page = kv_seq->page();
+    const bool paged = page < context_;  // flat: one page spans the whole context, the kernels read base() directly
+    const int64_t npl = (context_ + page - 1) / page;  // logical pages this slot takes
+    int attn_layers = 0;  // --split layer: only this rank's attention layers get pool pages
+    for (uint32_t l = lr_.lo; l < lr_.hi; ++l) attn_layers += cfg.full[l] ? 1 : 0;
+    // device page pointer per logical page, per own (layer, K / V); the store keeps every page (no truncate /
+    // offload) and with --kv-host 0 none leaves the device, so the table outlives the store it was built for
+    if (paged) kv_pages = Buf(size_t(attn_layers) * 2 * npl * sizeof(int64_t));
+    kv_table_h.assign(paged ? size_t(attn_layers) * 2 * npl : 0, 0);  // kept host-side: kept_blob / restore_kept address rows from it
+    const int32_t * dtab = paged ? kv_seq->device_table().data() : nullptr;
+    for (uint32_t l = 0, a = 0, ki = 0; l < cfg.layers; ++l) {
+        if (!cfg.full[l]) continue;
+        const bool own = lr_.owns(l);
+        if (own && paged) {
+            int64_t * t = kv_table_h.data() + size_t(a) * 2 * npl;
+            for (int64_t lp = 0; lp < npl; ++lp) {
+                const int32_t id = dtab[lp];
+                if (id < 0) throw std::runtime_error("paged KV: a page is not device-resident");
+                t[lp] = (int64_t)kv_pool->page_ptr(KvTier::device, int(a), true, id);
+                t[npl + lp] = (int64_t)kv_pool->page_ptr(KvTier::device, int(a), false, id);
+            }
+            key_cache[ki].pages = kv_pages.as<int64_t>() + size_t(a) * 2 * npl;
+            value_cache[ki].pages = key_cache[ki].pages + npl;
+        }
+        a += own ? 1 : 0;
+        ++ki;
     }
     if (paged) ck(cudaMemcpyAsync(kv_pages.p, kv_table_h.data(), kv_table_h.size() * sizeof(int64_t), cudaMemcpyHostToDevice,
                                   stream));  // same stream as the KV work: ordered before any reader
