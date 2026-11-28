@@ -15,7 +15,7 @@ host — the 0.8B test model routes through verify+commit, so `attn_split_k` is 
 prepared 2026-11-28, "the 27B decode-path run" below), and
 state export/import on paged (it skips layers with null `p`).
 
-## The 27B decode-path run (prepared 2026-11-28, awaiting the host run)
+## The 27B decode-path run (done 2026-11-28, host-verified)
 
 Goal: exercise the paged decode path `attn_split_k` on a big model, and measure the paged-vs-flat
 decode cost. The 0.8B test model cannot do it: `step()` (qwen35_forward.cpp:46-56) routes weights
@@ -71,6 +71,18 @@ Read the numbers with two caveats: the in-test decode tok/s is the `attn_split_k
 (`attn_mq_k` et al.) — the serve-smoke completion carries the serve-path number; and the
 production box runs the UD-IQ4_XS file on the local fork, a third weight set (its tok/s,
 user-reported, is the third reference point).
+
+**Results (closeout run 2026-11-28, `kv-unified-27b-closeout.sh`):**
+
+- no-model ctest 12/12 (regression after the state-path change).
+- Direct decode path (TQ3_4S-v2, `attn_split_k`, 904-token prompt): prefill 51.8 (flat) /
+  52.8 (paged) tok/s; decode 128 tokens: **47.5843 flat / 47.606 paged tok/s — paged
+  1.00046x flat**, tokens identical. The paged decode overhead on the direct path is zero.
+- Serve A/B, the production pairing (TQ_L + DFlash2 drafter + draft vocab, 32k context,
+  29-token prompt, 207 output, 134/511 draft accepted in both arms): **paged 120.06, flat
+  125.05 tok/s** (paged 96.0% of flat). Both arms sit at the top of the user's production
+  reference (120+ short context). The paged arm is the one that IMA'ed in the tree commit
+  before the `gather_path` fix — it now serves clean.
 
 ## Tree verify on paged (boundary resolved 2026-11-28, host-verified)
 
@@ -133,7 +145,7 @@ The serve arm (TQ_L + DFlash2, paged, 32k) answers the request under compute-san
 memcheck with no fault line in the report. The paged tree-verify path is done; the only
 unverified tree-verify corner left is GB10 deferred-commit (`defer`, cc >= 10).
 
-## State export/import on the paged store (fixed 2026-11-28, host verification pending)
+## State export/import on the paged store (fixed 2026-11-28, host-verified)
 
 The conversation-state path (`Engine::export_state` / `import_state`, the prompt-cache park,
 `share_kept`) was silently broken on the paged store: `kept_blob` / `restore_kept` copied the
@@ -151,7 +163,11 @@ k.pages` (a paged export now imports on a flat store of the same model and vice 
 Flat copies are byte-for-byte the old ones. Helper verified in the sandbox against a fake
 paged pool (byte-exact export/restore across page boundaries, non-own layers skipped);
 `state_roundtrip` takes `TQLLM_TEST_KV_STORE` so the host can run it on the paged store.
-Host run: the closeout script runs `state_roundtrip` flat + paged at 27B.
+
+Host-verified (closeout run): `state_roundtrip` on TQ_L 27B, flat and paged — both: kept
+state 906 positions / 203.438 MB (identical blob size across stores: the layout is
+store-agnostic), slot 1 reused 906 of 979 prompt tokens, turn 2 **identical** to slot 0's.
+Paged conversation state now round-trips end to end.
 
 ## Scope (design doc, Phase 1)
 
