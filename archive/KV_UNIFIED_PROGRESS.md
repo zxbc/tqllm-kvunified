@@ -10,9 +10,67 @@ in the sandbox, full CI-equivalent CPU ctest green) and **Phase 1 COMPLETE.** Al
 VERIFIED on the host. Round-trip 10: build PASS, no-model ctest 11/11, `state_roundtrip` PASS,
 `qwen35_paged` PASS for **all nine formats** (bf16, tq3, t4kv, tq3/tq2s, tq3k-tq2v, t4k-turbo3v,
 q8/tcq2, tcq3/tcq2, q8k-turbo3v), paged tqserve starts. Every registered KV format now runs paged, byte-identical to flat. Follow-ups (outside Phase 1):
-exercise the paged decode path `attn_split_k` on a TQ3_4S / BF16-weights model (e.g. the 27B-TQ on the
-host — the 0.8B test model routes through verify+commit, so `attn_split_k` is compile-checked only), and
+exercise the paged decode path `attn_split_k` on a TQ3_4S / BF16-weights model (e.g. the 27B on the
+host — the 0.8B test model routes through verify+commit, so `attn_split_k` is compile-checked only;
+prepared 2026-11-28, "the 27B decode-path run" below), and
 state export/import on paged (it skips layers with null `p`).
+
+## The 27B decode-path run (prepared 2026-11-28, awaiting the host run)
+
+Goal: exercise the paged decode path `attn_split_k` on a big model, and measure the paged-vs-flat
+decode cost. The 0.8B test model cannot do it: `step()` (qwen35_forward.cpp:46-56) routes weights
+other than TQ3_4S / BF16 through `verify(1) + commit(1)` — "the same per-column arithmetic as
+verify(n)" — and the comment names TQ4 explicitly as a weight the single-token path cannot read.
+The spec path (what serving and `qwen35_paged` use) verifies and never reaches `step()`, so
+`attn_split_k` is compile-checked only until this run.
+
+**Model finding (the "27B-TQ on the host" assumption was wrong twice):** the host's production
+27B is `~/models/Qwen3.8-27B-UD-IQ4_XS.gguf` (llama.cpp-style UD quant of the local
+fork), and the `YTan2000/Qwen3.8-27B-TQ` files are TQ3 / TQ4 — tqLLM-only GGUF types 301 / 300
+("TQ3 (3.125 bpw) and TQ4 (4.125)", per the repo README), *not* TQ3_4S (type 46). Neither reaches
+`attn_split_k`. The right file is `Qwen3.8-27B-TQ3_4S-v2.gguf` from
+`YTan2000/Qwen3.8-27B-TQ3_4S` (14,495,191,008 B, sha256 `52ef4a8b947aeb9b4df1d0478b03999380e963aa1151f4bd079973f2fdb64074`;
+v2 = fixed chat template, same weights): TQ3_4S with the "out6k" recipe (output layers + token
+embeddings Q6_K — `step()` reads both natively). Architecture: qwen35, 64 layers = 48 Gated
+DeltaNet + 16 Gated Attention (gated attention = head_dim 256, the dim the paged kernels have
+branches for), trained MTP heads (inert without `--mtp`). The TQ repo's `Qwen3.8-27B-TQ_L.gguf`
+(14,721,469,184 B, sha256 `0ab0f05816b595e34bcafd25bbbe0c3d247cab056a7aab99ccab7e5454e6e4b2`) is
+already on the host and is used for the rest of the run (below).
+
+**The test: `tests/qwen35_paged_decode.cpp`** (ctest `qwen35_paged_decode`, registered beside
+`qwen35_paged`, `SKIP_RETURN_CODE 77`). Drives the public `Model::forward` single-token API (the
+same path `tqbench` uses), flat then paged engine, sequentially in one process (each engine is
+destroyed before the next loads, so the 14.5 GB model fits the 24 GB card):
+
+- probe guard first: opens the GGUF (`gguf_open`, header only) and checks layer 0's FFN probe the
+  way `step()` does — `w_gu` (gate + up) if both parts exist and agree, else `w_down` — and
+  refuses to run unless it is TQ3_4S / BF16. Without the guard, a wrong model would pass
+  trivially on the verify path (tokens still agree there) and the test would have measured
+  nothing.
+- prompt: the 60-note pattern of `qwen35_paged` (`TQLLM_PAGED_NOTES`, default 60 → ~900 tokens,
+  spanning pages); context grows to the next power of two above prompt + count.
+- prefill is the single-token loop itself (no prefill GEMM, so **no wedge**: no
+  `calibrate_prefill`, no ubatch — both runs take identical arithmetic and must be
+  bit-identical without the pins `qwen35_paged` needs).
+- `TQLLM_PAGED_TOKENS` decode tokens (default 48; the host run uses 384); reports prefill and
+  decode tok/s per engine and the paged/flat ratio, and asserts token identity.
+
+**The host script: `kv-unified-27b-decode.sh`** (staged beside the build-test script, same
+conventions: incremental build in `~/kvunify/build`, the CUDA devel image, `:z` SELinux mounts).
+Refuses to run on an occupied GPU (> 2 GB in use — stop the production server on :8086 first).
+Order: no-model ctest set (incl. `kv_store_share`, `layering`) → `qwen35_paged` with **TQ_L**
+(spec-path paged-vs-flat identity at 27B scale, bf16 KV) → `qwen35_paged_decode` with
+**TQ3_4S-v2** (the direct decode path; `DECODE_TOK` default 384) → `tqserve --kv-store paged`
+with TQ_L at `--context 32768` (fit line, port readiness, one completion through the serve path;
+the image has no curl, so the request goes over bash `/dev/tcp`). Knobs: `TQ_FILE`,
+`TQ34S_FILE` (both in one directory — one mount; TQ3_4S-v2 downloads from HF if absent,
+sha256-checked), `DECODE_TOK`, `TARBALL`.
+
+Read the numbers with two caveats: the in-test decode tok/s is the `attn_split_k` path
+(`Model::forward`, as `tqbench` measures), while tqserve serves through the verify path
+(`attn_mq_k` et al.) — the serve-smoke completion carries the serve-path number; and the
+production box runs the UD-IQ4_XS file on the local fork, a third weight set (its tok/s,
+user-reported, is the third reference point).
 
 ## Scope (design doc, Phase 1)
 

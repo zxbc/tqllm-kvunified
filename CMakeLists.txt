@@ -469,6 +469,13 @@ if(TQLLM_CUDA)
   target_link_libraries(test-qwen35-paged PRIVATE tqllm tqjinja CUDA::cudart)
   add_test(NAME qwen35_paged COMMAND test-qwen35-paged)
   set_tests_properties(qwen35_paged PROPERTIES SKIP_RETURN_CODE 77)
+  # paged KV vs flat KV, direct decode path (Phase 1 follow-up): step() / attn_split_k on TQ3_4S / BF16
+  # weights (the spec path never reaches it) — same tokens, plus the paged-vs-flat decode tok/s
+  add_executable(test-qwen35-paged-decode tests/qwen35_paged_decode.cpp)
+  target_include_directories(test-qwen35-paged-decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test-qwen35-paged-decode PRIVATE tqllm tqjinja CUDA::cudart)
+  add_test(NAME qwen35_paged_decode COMMAND test-qwen35-paged-decode)
+  set_tests_properties(qwen35_paged_decode PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(test-moe-device tests/moe_device.cu)
   target_include_directories(test-moe-device PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-moe-device PRIVATE tqllm CUDA::cudart)
