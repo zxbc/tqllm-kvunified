@@ -242,6 +242,11 @@ dumps postdate the fork could not detect it, since branch and parent rewrite `[0
 
 Status: sandbox CPU build + ctest green (the fork itself is CUDA-only — the qwen35 engine compiles
 with `TQLLM_CUDA=ON` only, so the host round-trip below is the verification of the fork path).
+Lesson from the first host run: `test-qwen35-fork` links `CUDA::cudart`, so the sandbox's
+`TQLLM_CUDA=OFF` build never compiles the test file — the host caught two type errors in it
+(a shadowed loop bound, a `vector + vector`). The test is now checked in the sandbox with a
+syntax-only `g++ -fsyntax-only` pass over the same include set the CUDA build uses (the public
+headers are backend-neutral and branch on nothing CUDA).
 
 ## Scope (design doc, Phase 1)
 

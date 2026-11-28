@@ -56,11 +56,11 @@ int main() {
     try {
         tqllm::Tokenizer tok;
         tok.load(tokp ? tokp : model);
-        std::string notes;
+        std::string notestext;
         for (int i = 0; i < notes; ++i)
-            notes += "Note " + std::to_string(i) + ": shipment " + std::to_string(i * 37 % 101) + " left depot " +
-                     std::to_string(i % 7) + ".\n";
-        const std::string prompt = "user\nHere are notes:\n" + notes + "Which depot shipped the most? Answer in two sentences.\n\n";
+            notestext += "Note " + std::to_string(i) + ": shipment " + std::to_string(i * 37 % 101) + " left depot " +
+                         std::to_string(i % 7) + ".\n";
+        const std::string prompt = "user\nHere are notes:\n" + notestext + "Which depot shipped the most? Answer in two sentences.\n\n";
         const auto A = tok.encode(prompt);
         const uint32_t P = uint32_t(A.size());
         // the kept position of a cold prefill of A (kept_state_at: the chunk grid, kTail before the end)
@@ -107,7 +107,9 @@ int main() {
         }
         std::cout << "qwen35_fork: branch output on the shared prompt is identical to the parent's\n";
         // the branch's own tail: the shared prefix, then a different question (a different prompt tail past snap)
-        const auto A2 = std::vector<uint32_t>(A.begin(), A.begin() + snap) + tok.encode("How many notes mention depot 3? Answer with one number.\n\n");
+        const auto tail = tok.encode("How many notes mention depot 3? Answer with one number.\n\n");
+        std::vector<uint32_t> A2(A.begin(), A.begin() + snap);
+        A2.insert(A2.end(), tail.begin(), tail.end());
         const auto out3 = run(m, 1, A2, count);
         const auto out4 = run(m, 2, A2, count);  // the cold reference: a fresh slot prefills A2 from position 0
         if (out3 != out4) {
