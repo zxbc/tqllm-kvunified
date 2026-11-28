@@ -816,9 +816,10 @@ place and the branch would fork slot 0 directly.
   metadata) are parked as an **optional** todo — the port is complete without them. Suggested
   order: oversizing, then resident-parked + hashes together.
 - `kv-share-agentic-27b.sh` staged for the host: the production UD-IQ4_XS 27B on the 3090,
-  paged + flag on, 3 slots x 16384, against the design's agentic shapes — subagent fan-out on
-  a shared long system prompt (the `pc_sys` boundary), a branch with a divergent final echo,
-  the parent's continuation after the branch (shared pages stay intact), a mid-turn side
-  request (decision 1's defer/fork boundary), pool pressure, and a flag-off A/B arm for the
-  TTFT delta. Content checks ride on deterministic notes (depot arithmetic the model must
-  read from the shared prefix). Run pending.
+  paged + flag on, 3 slots x 13312 per slot, the DFlash2 drafter on (the production pairing;
+  `DRAFTER=0` disables), against the design's agentic shapes — subagent fan-out on a shared
+  long system prompt (the `pc_sys` boundary), a branch with a divergent final echo, the
+  parent's continuation after the branch (shared pages stay intact), a mid-turn side request
+  (decision 1's defer/fork boundary), pool coexistence, and a flag-off A/B arm for the TTFT
+  delta. Content checks ride on deterministic notes (depot arithmetic the model must read
+  from the shared prefix). Run pending.
