@@ -21,10 +21,13 @@ void topk16(const float * x, int len, int rows, float * vals, uint32_t * idx, cu
 // dst row r = src row ids[r] (row_bytes each), device ids.
 void gather_rows(const void * src, void * dst, const uint32_t * ids, int n, int64_t row_bytes, cudaStream_t);
 // Tree commit: in every described buffer, move row cols[d] to row d (d = 1 .. k - 1; cols[0] = 0, cols ascending).
+// Paged KV: pages != null — a device pointer per logical page of page_rows rows; row c lives at position pos + c.
 struct PathGather {
     void * base;
     int64_t row_bytes;  // multiple of 16
-    int use_pos;        // rows start at base + pos * row_bytes (KV caches)
+    int use_pos;        // rows start at base + pos * row_bytes (KV cache)
+    const int64_t * pages = nullptr;  // paged store: device pointer per logical page (null: flat)
+    int64_t page_rows = 0;            // rows per page (paged)
 };
 void gather_path(const PathGather * descs, int n, const int * cols, int k, int pos, cudaStream_t);
 // Device-side best-first token tree (anchor + budget nodes) from the DFlash2 lattice: tok / par / dep for the verify.

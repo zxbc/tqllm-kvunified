@@ -238,15 +238,29 @@ void dflash_lattice(const uint32_t * cand, const float * unary, const __nv_bfloa
 
 namespace {
 // One block per descriptor: row d <- row cols[d] for d = 1 .. k - 1 in order (cols[d] >= d, so no source row is
-// overwritten before it is read); rows start at base + (use_pos ? pos : 0) * row_bytes.
+// overwritten before it is read); rows start at base + (use_pos ? pos : 0) * row_bytes, or — for a paged KV
+// (pages != null) — row r = pos + d(c) is taken from logical page r / page_rows.
 __global__ void gather_path_k(const tqllm_cuda::PathGather * g, const int * cols, int k, int pos) {
     const auto & dsc = g[blockIdx.x];
-    uint8_t * base = static_cast<uint8_t *>(dsc.base) + (dsc.use_pos ? int64_t(pos) * dsc.row_bytes : 0);
     for (int d = 1; d < k; ++d) {
         const int c = cols[d];
         if (c != d) {
-            const uint4 * s = reinterpret_cast<const uint4 *>(base + int64_t(c) * dsc.row_bytes);
-            uint4 * t = reinterpret_cast<uint4 *>(base + int64_t(d) * dsc.row_bytes);
+            const uint4 * s;
+            uint4 * t;
+            if (dsc.pages) {  // pg holds device pointers as integers; row r sits in page r / pr
+                const int64_t * pg = dsc.pages;
+                const int64_t pr = dsc.page_rows, rb = dsc.row_bytes;
+                const uint8_t * sp = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(pg[(pos + c) / pr]))
+                                     + int64_t((pos + c) % pr) * rb;
+                const uint8_t * tp = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(pg[(pos + d) / pr]))
+                                     + int64_t((pos + d) % pr) * rb;
+                s = reinterpret_cast<const uint4 *>(sp);
+                t = reinterpret_cast<uint4 *>(const_cast<uint8_t *>(tp));
+            } else {
+                uint8_t * base = static_cast<uint8_t *>(dsc.base) + (dsc.use_pos ? int64_t(pos) * dsc.row_bytes : 0);
+                s = reinterpret_cast<const uint4 *>(base + int64_t(c) * dsc.row_bytes);
+                t = reinterpret_cast<uint4 *>(base + int64_t(d) * dsc.row_bytes);
+            }
             for (int64_t i = threadIdx.x; i < dsc.row_bytes / 16; i += blockDim.x) t[i] = s[i];
         }
         __syncthreads();

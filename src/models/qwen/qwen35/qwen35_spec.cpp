@@ -760,8 +760,10 @@ bool Qwen35Engine::dflash_advance() {
                     continue;
                 }
                 if (cfg.full[l]) {
-                    g.push_back({key_cache[attn_i].p, kv_row_bytes(true), 1});
-                    g.push_back({value_cache[attn_i].p, kv_row_bytes(false), 1});
+                    const KvRef & kr = key_cache[attn_i], & vr = value_cache[attn_i];
+                    const int64_t pr = kr.pages ? kv_pool->geometry().page : 0;
+                    g.push_back({kr.p, kv_row_bytes(true), 1, kr.pages, pr});
+                    g.push_back({vr.p, kv_row_bytes(false), 1, vr.pages, pr});
                     if (qsa.on) g.push_back({qsa.layer[attn_i].tok->p, int64_t(tqllm_cuda::kQsa27Dim) * 2, 1});
                     ++attn_i;
                 } else {

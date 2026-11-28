@@ -1637,8 +1637,10 @@ public:
                         continue;
                     }
                     if (cfg.full[l]) {
-                        gd.push_back({kc_of(g.slot)[attn_i].p, kv_row_bytes(true), 1});
-                        gd.push_back({vc_of(g.slot)[attn_i].p, kv_row_bytes(false), 1});
+                        const KvRef & kr = kc_of(g.slot)[attn_i], & vr = vc_of(g.slot)[attn_i];
+                        const int64_t pr = kr.pages ? kv_pool->geometry().page : 0;
+                        gd.push_back({kr.p, kv_row_bytes(true), 1, kr.pages, pr});
+                        gd.push_back({vr.p, kv_row_bytes(false), 1, vr.pages, pr});
                         if (qsa.on) gd.push_back({qsa.layer[attn_i].tok->p, int64_t(tqllm_cuda::kQsa27Dim) * 2, 1});
                         ++attn_i;
                     } else {

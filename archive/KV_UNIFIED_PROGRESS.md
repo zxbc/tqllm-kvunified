@@ -97,6 +97,37 @@ A/B (both stores, tree mode) runs. Outstanding after the host run: the GB10 defe
 path (`defer`, cc >= 10) with paged tree verify stays unverified (the host is a 3090,
 `defer` = false), and QSA stays flat-only.
 
+### The paged tree-commit IMA (found 2026-11-28, fixed in `gather_path`)
+
+The paged serve arm (TQ_L + DFlash2, 32k context, draft block 7) died with an illegal memory
+access while the flat arm ran at 115.5 tok/s. The `qwen35_paged` test at 1024 context / draft 3
+passed, but 32768 / draft 7 reproduced the crash in the test harness too. compute-sanitizer
+memcheck located it:
+
+```
+Invalid __global__ read of size 16 bytes
+    at tqllm_cuda::<unnamed>::gather_path_k(const PathGather *, const int *, int, int)+0x370
+    Access to 0x14200 is out of bounds
+    Host Frame: tqllm::qwen35_detail::Qwen35Engine::dflash_advance() in tqserve
+```
+
+Root cause: when the accepted tree path is **non-contiguous** (a verify column skipped over),
+the commit gathers the accepted rows of every KV buffer with `gather_path`, whose descriptors
+were built from the *flat* per-layer bases (`KvRef.p` in `tree_step_batch`, and the
+single-slot path in `qwen35_spec.cpp`). In a paged store `KvRef.p` is **null** (the rows live
+in the pool pages, `KvRef.pages` holds the per-logical-page pointer table), so the kernel
+computed `0 + (pos + c) * row_bytes` — a ~80 KB address at position 80 — and faulted. The
+gather only runs for non-contiguous accepts, which is why 1024 / draft 3 (a 48-token run with
+contiguous accepts) passed while 32768 / draft 7 and the serve run hit it.
+
+Fix: `PathGather` gains `pages` (the same per-logical-page device pointer table the paged
+attention branches already use) + `page_rows` (the pool page size,
+`kv_pool->geometry().page`); `gather_path_k` resolves row `pos + c(d)` through logical page
+`(pos + c) / page_rows` when `pages != null`, and both call sites fill the paged descriptors
+from `KvRef.pages`. Flat descriptors are byte-for-byte the old behaviour. Host re-verification
+pending: the canary + matrix + sanitizer bisect run doubles as the regression check (32768 / 7
+must pass, the serve arm must answer, no sanitizer fault).
+
 ## Scope (design doc, Phase 1)
 
 - Lift the flat-only throw in `qwen35_load.cpp` for `--kv-store paged` / `tiered`.
