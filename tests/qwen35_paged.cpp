@@ -4,7 +4,8 @@
 // two runs share it). Model test: TQLLM_TEST_MODEL (a qwen35 GGUF), TQLLM_TEST_TOKENIZER (optional: the model file);
 // skipped without them (exit 77). TQLLM_TEST_DRAFTER (a DFlash2 GGUF) + TQLLM_TEST_DRAFT_VOCAB (optional) run the
 // comparison with tree verify: the drafter's tree blocks are verified against the paged page tables, not one flat row
-// arena.
+// arena. TQLLM_PAGED_CTX (default 1024) / TQLLM_PAGED_DRAFT_MAX (default 3) widen the geometry toward the serve
+// configuration (32768 context, draft block 7).
 #include "tqllm/model.hpp"
 #include "tqllm/options.hpp"
 #include "tqllm/tokenizer.hpp"
@@ -45,9 +46,9 @@ static void diff_kv(const std::string & fa, const std::string & fb) {
     std::cout << "qwen35_paged: KV dump: " << total << " of " << a.size() << " bytes differ\n";
 }
 
-static std::vector<uint32_t> run(tqllm::Model & m, const std::vector<uint32_t> & in, uint32_t count) {
+static std::vector<uint32_t> run(tqllm::Model & m, const std::vector<uint32_t> & in, uint32_t count, int draft) {
     m.select_slot(0);
-    m.spec_begin(in, count, 3);
+    m.spec_begin(in, count, draft);
     while (m.spec_advance()) {}
     return m.spec_finish();
 }
@@ -60,6 +61,12 @@ int main() {
     const char * dvocab = std::getenv("TQLLM_TEST_DRAFT_VOCAB");
     const char * kvfmt = std::getenv("TQLLM_KV");
     const std::string kv = kvfmt ? kvfmt : "bf16";
+    // TQLLM_PAGED_CTX (default 1024) and TQLLM_PAGED_DRAFT_MAX (default 3): the serve geometry for
+    // reproducing serve-side issues (32768 context, the drafter's default block of 7).
+    const char * ctxenv = std::getenv("TQLLM_PAGED_CTX");
+    const char * dmaxenv = std::getenv("TQLLM_PAGED_DRAFT_MAX");
+    const int ctx = ctxenv ? std::max(1024, std::atoi(ctxenv)) : 1024;
+    const int draft = dmaxenv ? std::max(1, std::atoi(dmaxenv)) : 3;
     // The two runs must start from bit-identical hidden states, or the test compares paged-vs-flat through a wedge:
     // the prefill GEMM path is picked by live timing (calibrate_prefill) and the prefill chunk by free memory, and
     // the flat and the paged engine free slightly different amounts. Pin both to deterministic values.
@@ -79,26 +86,29 @@ int main() {
         const std::string tag = "tqllm_paged_" + std::to_string(::getpid()) + "_";
         const std::string dfl = (std::filesystem::temp_directory_path() / (tag + "flat.bin")).string();
         const std::string dpg = (std::filesystem::temp_directory_path() / (tag + "paged.bin")).string();
-        setenv("TQLLM_KV_DUMP", dfl.c_str(), 1);  // every prefill dumps the whole K/V cache
+        const bool dump = ctx <= 4096;  // the dump is the whole context-sized cache: 4 GB at 32k
+        if (dump) setenv("TQLLM_KV_DUMP", dfl.c_str(), 1);  // every prefill dumps the whole K/V cache
+        else unsetenv("TQLLM_KV_DUMP");
         {  // flat reference (the two runs must share the KV format)
             tqllm::EngineOptions of; of.kv_store = "flat"; of.kv = kv; of.kv_host = 0; of.ubatch = 1024;
             if (drafter) of.draft_model = drafter;
             if (dvocab) of.draft_vocab = dvocab;
-            tqllm::Model mf(model, tokp ? tokp : model, 1024, 1, of);
-            ref = run(mf, p1, count);
+            tqllm::Model mf(model, tokp ? tokp : model, ctx, 1, of);
+            ref = run(mf, p1, count, draft);
         }
         if (ref.empty()) { std::cout << "qwen35_paged: FAIL: the flat run produced no tokens\n"; return 1; }
-        setenv("TQLLM_KV_DUMP", dpg.c_str(), 1);
+        if (dump) setenv("TQLLM_KV_DUMP", dpg.c_str(), 1);
         {  // paged: the same prompt must give the same tokens
             tqllm::EngineOptions o; o.kv_store = "paged"; o.kv = kv; o.kv_host = 0; o.ubatch = 1024;
             if (drafter) o.draft_model = drafter;
             if (dvocab) o.draft_vocab = dvocab;
-            tqllm::Model m(model, tokp ? tokp : model, 1024, 1, o);
-            got = run(m, p1, count);
+            tqllm::Model m(model, tokp ? tokp : model, ctx, 1, o);
+            got = run(m, p1, count, draft);
         }
         unsetenv("TQLLM_KV_DUMP");
-        diff_kv(dfl, dpg);  // after the last prefill: what the decode actually saw
-        std::cout << "qwen35_paged: KV " << kv << (drafter ? " (tree verify)" : "") << ": " << p1.size()
+        if (dump) diff_kv(dfl, dpg);  // after the last prefill: what the decode actually saw
+        std::cout << "qwen35_paged: KV " << kv << (drafter ? " (tree verify, draft " + std::to_string(draft) + ")" : "")
+                  << ", context " << ctx << ": " << p1.size()
                   << " prompt tokens (" << p1.size() / 256 + 1
                   << " pages of 256), " << got.size() << " generated tokens:";
         for (size_t i = 0; i < got.size(); ++i) std::cout << ' ' << got[i];
