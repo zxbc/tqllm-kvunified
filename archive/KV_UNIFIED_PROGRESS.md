@@ -72,7 +72,7 @@ Read the numbers with two caveats: the in-test decode tok/s is the `attn_split_k
 production box runs the UD-IQ4_XS file on the local fork, a third weight set (its tok/s,
 user-reported, is the third reference point).
 
-## Tree verify on paged (boundary resolved 2026-11-28, host verification pending)
+## Tree verify on paged (boundary resolved 2026-11-28, host-verified)
 
 The serve A/B with the production pairing (DFlash2 drafter, tree verify) hit the Phase-1
 flat-only guard (`qwen35_load.cpp`: `tree verify (drafter trees) is flat-only so far`). The
@@ -124,9 +124,14 @@ Fix: `PathGather` gains `pages` (the same per-logical-page device pointer table 
 attention branches already use) + `page_rows` (the pool page size,
 `kv_pool->geometry().page`); `gather_path_k` resolves row `pos + c(d)` through logical page
 `(pos + c) / page_rows` when `pages != null`, and both call sites fill the paged descriptors
-from `KvRef.pages`. Flat descriptors are byte-for-byte the old behaviour. Host re-verification
-pending: the canary + matrix + sanitizer bisect run doubles as the regression check (32768 / 7
-must pass, the serve arm must answer, no sanitizer fault).
+from `KvRef.pages`. Flat descriptors are byte-for-byte the old behaviour.
+
+Host-verified (2026-11-28, run after the fix): canary 1024 / 7 and the full matrix
+(2048 / 7, 4096 / 7, 8192 / 7, 32768 / 3, 32768 / 7) all PASS — paged == flat tokens,
+KV dumps 0 bytes differ — and 32768 / 7, the cell that reproduced the crash, is green.
+The serve arm (TQ_L + DFlash2, paged, 32k) answers the request under compute-sanitizer
+memcheck with no fault line in the report. The paged tree-verify path is done; the only
+unverified tree-verify corner left is GB10 deferred-commit (`defer`, cc >= 10).
 
 ## Scope (design doc, Phase 1)
 
