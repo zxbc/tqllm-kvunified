@@ -812,9 +812,22 @@ private:
     enum : int { kGraphVerify, kGraphBatch, kGraphDraft, kGraphCommit };
     tqllm::GraphLru<cudaGraphExec_t> glru;
     size_t graph_keep = 0;  // a miss evicts while less than this is free (0: by count only, e.g. WSL reads ~0 free)
+    // --graph-cache 0: the step runs eagerly (no capture, no replay, so a pointer a fork replaces can never go
+    // stale); the caller still launches the returned exec, which is an empty graph — a no-op on the stream
+    static cudaGraphExec_t noop_exec() {
+        static cudaGraphExec_t e = [] {
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t x = nullptr;
+            if (cudaGraphCreate(&g, 0) != cudaSuccess || cudaGraphInstantiate(&x, g, 0) != cudaSuccess)
+                throw std::runtime_error("noop graph create failed");
+            cudaGraphDestroy(g);
+            return x;
+        }();
+        return e;
+    }
     template <class Body>
     cudaGraphExec_t cached_graph(int family, uint64_t key, Body && body) {
-        if (opt.graph_cache <= 0) return body();  // --graph-cache 0: eager, never capture or replay
+        if (opt.graph_cache <= 0) return body(), noop_exec();  // eager: never capture or replay
         if (cudaGraphExec_t e = glru.find(family, key)) return e;
         static const bool dbg_graphs = tqllm::debug_on("graphs");
         if (dbg_graphs) {
@@ -841,7 +854,7 @@ private:
     // verify graphs with the host KV tail: captured once, the staging copies' memcpy nodes kept and updated in place
     template <class Body>
     cudaGraphExec_t cached_verify_graph(int family, uint64_t key, Body && body) {
-        if (opt.graph_cache <= 0) return body();  // --graph-cache 0: eager, never capture or replay
+        if (opt.graph_cache <= 0) return body(), noop_exec();  // eager: never capture or replay
         if (lora_now()) key ^= uint64_t(1) << 48;  // free in verify keys (n < 256); batch keys are hashes
         if (!kv_staged) return cached_graph(family, key, std::forward<Body>(body));
         key = (key ^ tqllm::qwen35::stage_graph_kind(stage_plan())) * 1099511628211ull;
