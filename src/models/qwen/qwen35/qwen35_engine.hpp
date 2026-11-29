@@ -814,6 +814,7 @@ private:
     size_t graph_keep = 0;  // a miss evicts while less than this is free (0: by count only, e.g. WSL reads ~0 free)
     template <class Body>
     cudaGraphExec_t cached_graph(int family, uint64_t key, Body && body) {
+        if (opt.graph_cache <= 0) return body();  // --graph-cache 0: eager, never capture or replay
         if (cudaGraphExec_t e = glru.find(family, key)) return e;
         static const bool dbg_graphs = tqllm::debug_on("graphs");
         if (dbg_graphs) {
@@ -840,6 +841,7 @@ private:
     // verify graphs with the host KV tail: captured once, the staging copies' memcpy nodes kept and updated in place
     template <class Body>
     cudaGraphExec_t cached_verify_graph(int family, uint64_t key, Body && body) {
+        if (opt.graph_cache <= 0) return body();  // --graph-cache 0: eager, never capture or replay
         if (lora_now()) key ^= uint64_t(1) << 48;  // free in verify keys (n < 256); batch keys are hashes
         if (!kv_staged) return cached_graph(family, key, std::forward<Body>(body));
         key = (key ^ tqllm::qwen35::stage_graph_kind(stage_plan())) * 1099511628211ull;

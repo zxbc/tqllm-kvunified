@@ -190,7 +190,7 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
         o.fit_lossy = v == "on";
     }
     else if (a == "--slot-reserve") o.slot_reserve_mb = count(0);
-    else if (a == "--graph-cache") o.graph_cache = count(1);
+    else if (a == "--graph-cache") o.graph_cache = count(0);  // 0: run every step eagerly, no CUDA graphs (debug)
     else if (a == "--graph-keep-mb") o.graph_keep_mb = count(0);
     else return false;
     return true;
@@ -206,7 +206,7 @@ const char * engine_options_usage() {
            "          Flash-Next prefill: [--prefill-chunk N (16384)] [--prefill-sub N (2048)] [--prefill-stage N (192)] [--prefill-reserve-mb N (1000)]\n"
            "          [--prefill-arena-mb N (3800)] [--dense-cache-mb N (600)] [--prefill-borrow auto|all|N (auto)]\n"
            "          [-fit on|off (on)] [-fitt MiB free after loading (768; 256 under WSL)] [-fitc smallest context the fit may set (4096)] [--mtp (draft with the model's own MTP head; text-only, greedy or sampled, --np 1) (not with -md)] [-fitl on|off (on: pick KV / context / prefill buffers to fit and announce them; off: refuse instead)] [--gemm-rows N (prefill FP16 weight blocks of N rows; 0 whole matrices)]\n"
-           "          [--slot-reserve MiB free per parallel slot (128)] [--graph-cache captured CUDA graphs kept (256)] [--graph-keep-mb MiB: a graph miss also evicts while less is free (384)]\n";
+           "          [--slot-reserve MiB free per parallel slot (128)] [--graph-cache captured CUDA graphs kept (256); 0 = eager, no graphs] [--graph-keep-mb MiB: a graph miss also evicts while less is free (384)]\n";
 }
 
 void check_env_flags(const char * tool) {
