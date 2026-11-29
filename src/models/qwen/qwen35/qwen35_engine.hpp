@@ -1445,7 +1445,7 @@ public:
         // Device-resident body (positions in d_pos, tokens / anchor in d_tok): with the K/V ring the kernel grids do not
         // depend on pos, so the whole draft is captured once as a CUDA graph and replayed.
         const bool subset = mtp.draft_head.p != nullptr && !dsub_rows;
-        const bool graph = dfl_fixed_grids() && !subset;
+        const bool graph = dfl_fixed_grids() && !subset && opt.graph_cache > 0;  // --graph-cache 0: eager draft block too
         auto body = [&] {
         if (dfl.dspark) {
             dspark_forward(pos);
