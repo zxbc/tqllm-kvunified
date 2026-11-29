@@ -988,5 +988,13 @@ place and the branch would fork slot 0 directly.
 - **Sizing:** `--prompt-park-mb` must exceed one whole conversation (the park's spaces are
   sized for `context / 2` and allocated per use; at tq3 a conversation costs roughly
   20 KB/token, so 242k tokens is ~4.8 GB). The launcher uses 16384.
+- **np = 3 regression on the same build** (`base` probe: 3 slots x 13312, park 4096,
+  drafter on): S1 6.75 s (cold), S3 3.54 s (the divergent branch, resumed at `pc_sys`),
+  S4 0.66 s (the parent's continuation, its pages intact), S6-side 0.27 s, P0 62,
+  **P1 19** — the fork path still reads the right KV, so the wider `park_swap` did not
+  disturb it. `/admin/slots` reporting `allocated 3, slots 3` is how to tell this server
+  from the one-slot probe: `/health`'s `context` is per slot (39936 / 3 = 13312, the
+  probe's total), which is easy to misread.
 - **Open follow-up:** at np >= 2 `park_swap` still parks only boundary states for a
-  divergent request — the fork covers that case, so it is a smaller win, not a bug.
+  divergent request that a fork does not take — the fork covers the common case, so it
+  is a smaller win, not a bug.
