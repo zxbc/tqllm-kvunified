@@ -898,3 +898,50 @@ place and the branch would fork slot 0 directly.
   `~/kvunify/agentic-logs/{on,off}.log` show each admission's computed reuse; if the
   reuse is 4096 but the TTFT is still a full prefill, the flat path is ignoring the
   admitted reuse (an admission/engine mismatch worth a bug).
+
+### Host runs 5-6 and the P1 wrong answer (2026-11-29): a stale captured graph
+
+- **Runs 5 and 6: every fork/park/pool mechanic is sound.** Run 5's mass fork refusals
+  were the test's own stale `--prompt-park-mb 512`, below one 833 MB kept blob; with
+  4096 the same sequence forks everywhere it should. Run 6: S3, SA, S6-side, P0 and P1
+  all forked at `pc_sys` 5610, each parking the branch slot's state first (3 parked =
+  2.63 of 4 GiB, zero refusals), S6's mid-turn overlap and the batched two-slot step ran
+  clean (run 3's hang did not reproduce), S4's parent stayed intact, VRAM 22338 MB. Every
+  fork lands at 5610 because that is the only kept position that carries a host state
+  copy (the snap/anchor copies are absent) — expected, not a bug.
+- **P1 answered 34 instead of 19 — only on the ON arm, only with the drafter.** Not a
+  model limitation (an earlier note here said so; that was wrong). A lookup probe on the
+  OFF arm (`kv-probe-lookups.sh`) answered all 15 precomputed lookups exactly, P1's
+  included. The ON arm reproduces 34 deterministically with the same geometry
+  (`kv-probe-onarm.sh`: ON 34, OFF 19, every other request identical on both arms).
+- **Ablation (`kv-probe-ablate.sh`), same build, ON arm:** without the drafter 19,
+  without the S6 concurrent pair 19, with slot 2 empty at P1's fork 19, base 34. So the
+  bug needs the drafter *and* the concurrent pair — but neither can be the cause:
+  `accept()` only commits tokens the target itself verified, so a wrong draft can never
+  reach the output, and the answer therefore comes from the target's own verify forward
+  reading different KV.
+- **The cause: the verify graphs' keys named the step, not the slot's page table.**
+  `fill_kv_pages()` allocates a *fresh* `kv_pages` buffer whenever a slot's store is
+  rebuilt, and `fork_state` rebuilds the branch slot's store. A captured graph bakes in
+  the table's device address (`attn_mixer` / `attn_core` take `kc_of(slot)[li].pages`),
+  while the keys carried only `(n, slot, cur, sp, bucket, ...)`. With `NSLOT = 2` the
+  `(cur, sp)` pairs cycle through all four combinations inside any two-step request, so
+  P1's first decode step after the fork matched a graph captured while slot 2 held the
+  previous conversation and walked the old page mapping into pool-reused pages — which is
+  why the answer (34 = Note 91 in the *main* note set, outside P1's 0-22 value range)
+  belonged to another conversation. P0 survived by pool ordering: its freed pages came
+  straight back to it. The OFF arm is immune: a flat store's base pointer never moves.
+  The drafter and the concurrent pair only decide which keys were captured and which key
+  the first step lands on — both dodge the stale entry.
+- **Confirmed with `--graph-cache 0`** (new: the option now accepts 0 and runs every
+  step, the drafter block included, eagerly with no capture at all; the callers still
+  launch a no-op exec). Base sequence, no graphs: P1 = 19, every lookup exact.
+- **Fix (`9fe88d8`):** a per-slot `kv_gen` is bumped in `fill_kv_pages` and on eviction,
+  carried in `SeqState` and swapped with the slot, and folded into all three verify-graph
+  keys (`verify_async`, `dflash_step`, `tree_step_batch`). Verified on the host: the base
+  sequence with graphs on answers 19 again. The temporary debug commit (`71b6369`) is
+  reverted.
+- **Testing note:** the probe/replay scripts now run the server in a detached container
+  (`--host 0.0.0.0`, log under `~/kvunify/logs`) and drive it from a plain-python client,
+  so a sandbox can run the sequence over the published port; `kv-build-only.sh` rebuilds
+  incrementally without ctest or the 0.8B model.
