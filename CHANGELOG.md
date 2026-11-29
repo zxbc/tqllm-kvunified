@@ -31,6 +31,13 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   prints each resume decision — the images kept and the ones the request carried — and why a boundary was refused.
 
 ### Fixed
+- The one-slot park (`--np 1`) saved a stale recurrent state at a request's end on cc >= 10 hosts. The tree
+  verify's commit is deferred there (`defer`), so the conv / gated-delta state at the end of a reply is one verify
+  step behind the KV rows until the next verify replays it. `park_live` copied it without flushing, so a
+  conversation that a side request displaced resumed with a recurrence that never saw the last part of its own
+  reply — up to the whole answer when the reply fit in one draft — while the rows were current. A second turn
+  after a title generation or subagent came back fluent but off-topic. `park_live` now flushes the pending replay
+  first. See `docs/dev/bug-hunt-park-live-state.md`.
 - The prompt cache now resumes image prompts. An image is `nx * ny` copies of the image-pad token, so a cache keyed on
   token ids could not tell two images of the same grid apart and the server refused reuse for any request carrying one:
   a chat that had an image anywhere in its history re-prefilled the whole prompt on every turn (20-60K tokens, 25-44 s

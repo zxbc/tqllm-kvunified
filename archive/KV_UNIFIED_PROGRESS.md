@@ -1014,3 +1014,28 @@ place and the branch would fork slot 0 directly.
   production line verbatim (model, drafter, template, sampling) with `--kv-store paged`,
   `TQLLM_KV_SHARE=on`, the park and `--prompt-cache on`; `NP=1` / 242144 tokens by default,
   which is the geometry the one-slot park fix exists for.
+
+### The one-slot park saved a stale recurrent state (2026-11-29)
+
+Bug hunt write-up: `docs/dev/bug-hunt-park-live-state.md`.
+
+- **Reported:** a chat's second turn answers wrongly after a side request (title generation,
+  subagent) has taken the one slot. Fluent but off-topic, not mojibake.
+- **Repro (live server, np=1, paged, tq3, drafter):** turn 1 `reuse=0/1256 out=7`; a side
+  request with its own system prompt displaces the slot; turn 2 `reuse=1263/1291 out=35`
+  and *"I'm sorry, but I'm unable to provide a direct answer…"*. Control without the side
+  request: `reuse=1263/1291 out=7`, `const b = 2;`. Same reuse, so the rows are right and
+  only the saved state is wrong.
+- **Cause:** `defer` (tree verify, cc >= 10) folds the commit replay into the *next*
+  verify. At a request's end the conv / gated-delta state is therefore one verify step
+  behind the KV rows; `dflash_finish` does not flush. `park_live` copied that state
+  without flushing, so the parked blob had current rows next to a lagging recurrence. The
+  lag is the last step's accepted path — the whole answer when the reply fits in one
+  draft, which is why the 7-token reply collapsed and the 1200-token probes only differed.
+  The non-park path is safe: the next request's first `verify_async` flushes before reading.
+- **Fix:** `park_live` calls `flush_pending()` before `pc_copy_dir`. Surgical: the replay
+  stays folded into the next verify except when a conversation is actually parked.
+- **Not affected:** `park_out`, `share_kept`, `export_state` / `import_state` use the
+  boundary states, which are saved during the prefill where every commit is whole.
+- **Pending:** rebuild on the host and re-run `repro5` / `repro6`; expect turn 2 warm =
+  `const b = 2;` at `reuse=1263/1291`.

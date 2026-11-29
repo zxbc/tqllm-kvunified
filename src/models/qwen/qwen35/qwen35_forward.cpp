@@ -2044,6 +2044,12 @@ std::unique_ptr<StateBlob> Qwen35Engine::kept_blob_at(uint32_t pos, std::unique_
 void Qwen35Engine::park_live() {
     if (!park_ || !pc_on || !pc_conv || !pc_live || pc_seq.empty()) return;
     const uint32_t pos = uint32_t(pc_seq.size());
+    // The tree verify's commit is deferred (defer, cc >= 10): the last step's accepted path lives in the stash and its
+    // recurrent state is only replayed by the next verify's kernels. The next verify never comes here, so without this
+    // flush the copy below reads the state from *before* the last accepted path while the rows already cover it — a
+    // short reply generated in one step resumes as if the assistant had said nothing. flush_pending replays the path
+    // into the device buffers and advances cur, exactly as the next request's verify_async would have.
+    flush_pending();
     auto state = std::make_unique<HostBuf>((conv_state.size() / NSLOT) * (conv_bytes() + rec_bytes()));
     pc_copy_dir(*state, true);  // the device recurrent state at the live end -> host
     auto b = kept_blob_at(pos, state, true);
