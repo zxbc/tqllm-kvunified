@@ -107,7 +107,8 @@ repeats it (`const b = 2;\nconst b = 2;`, `const b = 2;\n\n\nconst b = 2;`, or a
 failing turns have `drafted` 21-141 vs 7 for the clean ones, i.e. the drafter proposes a repeated block and the
 verify accepts it. The control arm never shows it. So the park's restored state is now good enough to produce
 the right answer, but the restored drafter state still occasionally seeds the fork's repeat/stop bug — a
-separate follow-up from the park-state fix.
+separate follow-up from the park-state fix. Its own hand-off (symptom, evidence and leads) is in
+`docs/dev/bug-hunt-repeat-output.md`.
 
 ### Note on the host
 
