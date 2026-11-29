@@ -382,6 +382,13 @@ private:
     std::string lora_layout() const;  // "|lora=s0,s1,..." when runtime LoRA adapters are loaded, else empty
     size_t kept_kv_bytes(uint32_t snap) const;
     std::unique_ptr<StateBlob> kept_blob(bool move_state, bool sys = false);  // the active slot's kept state (sys: the system-message one); move_state: pc_host goes into it
+    // the same at an arbitrary position `pos` with `state` (the recurrent state there): what park_live needs, since the
+    // live end of a conversation is not a kept boundary
+    std::unique_ptr<StateBlob> kept_blob_at(uint32_t pos, std::unique_ptr<HostBuf> & state, bool move_state);
+    // the slot's whole conversation -> the park, at its live end (rows + recurrent state at pc_seq.size()). A subagent
+    // with its own system prompt covers 0 tokens of the slot's state, so without this only a coarse kept boundary is
+    // saved and the chat re-reads its own body when it comes back (the np=1 case: one slot, no fork possible).
+    void park_live();
     void restore_kept(StateBlob & b, bool take_state);       // into the active slot; take_state: its pc_host part is taken back
     // the kept KV rows (0 .. snap-1) of every own attention layer, layer by layer — the K rows then the V rows of
     // each layer, the blob's layout: flat: one copy per (layer, K / V); paged: page by page through the host copy of

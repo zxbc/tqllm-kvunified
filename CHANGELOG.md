@@ -22,6 +22,12 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   hang comes from a captured graph.
 
 ### Fixed
+- Branch sharing at one slot (`--np 1`): the park is now built for a single slot, and a request that displaces the
+  slot's conversation parks it **whole** — rows and recurrent state at the live end — instead of only at the last
+  kept message boundary. A subagent with its own system prompt no longer makes the main chat re-read its entire body
+  when it returns: it resumes at its end and prefills only what arrived in between. (A fork needs a second slot, so
+  at `--np 1` the park is the mechanism; `--prompt-park-mb` must exceed one conversation.) The load also warns when
+  `TQLLM_KV_SHARE=on` runs with the prompt cache off, since nothing can be kept then.
 - Branch sharing: a captured verify graph could be replayed for a slot whose page table a fork had just rebuilt
   (`fill_kv_pages` allocates a new table). The graph keys named the step shape and the slot but not the table, so a
   branch's first step could walk the previous conversation's page mapping and read pool-reused pages — silent wrong

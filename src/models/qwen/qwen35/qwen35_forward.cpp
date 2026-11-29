@@ -1872,7 +1872,10 @@ int Qwen35Engine::split_min(int v) {
 
 
 void Qwen35Engine::park_init(int slots) {
-    if (!pc_on || slots < 2 || opt.prompt_park == 0) return;
+    // One slot included: it is the case the park matters most in. One slot cannot fork, so a side request (a
+    // subagent with its own system prompt) has nowhere to go, and the conversation it displaces must be kept
+    // outside the slot to come back. The park is host memory; --prompt-park-mb caps it.
+    if (!pc_on || opt.prompt_park == 0) return;
     // spaces are sized for a typical kept conversation (half the slot's context; each space's buffer is allocated to
     // fit when it is used): sized for the full context, 16 agents of 17K tokens got 13 spaces on a GB10 and 3 lost theirs
     const uint32_t typical = std::max<uint32_t>(context_ / 2, 1);
@@ -1983,10 +1986,15 @@ char * Qwen35Engine::kv_kept_rows(char * h, uint32_t snap, bool to_host) {
 }
 
 std::unique_ptr<StateBlob> Qwen35Engine::kept_blob(bool move_state, bool sys) {
-    const uint32_t pc_snap = sys ? this->pc_sys : this->pc_snap;  // the positions this blob keeps
-    auto & pc_host = sys ? pc_sys_host : this->pc_host;
-    if (!pc_conv || !pc_snap || !pc_host || pc_seq.size() < pc_snap) return nullptr;
-    const size_t db = dfl_park_bytes(pc_snap), need = kept_kv_bytes(pc_snap);
+    const uint32_t pos = sys ? pc_sys : pc_snap;  // the position this blob keeps
+    return kept_blob_at(pos, sys ? pc_sys_host : pc_host, move_state);
+}
+
+// `pos` is where the blob resumes; `state` is the recurrent state at pos (pc_host holds one only for the kept
+// boundaries, so park_live copies the live end into its own buffer first).
+std::unique_ptr<StateBlob> Qwen35Engine::kept_blob_at(uint32_t pos, std::unique_ptr<HostBuf> & state, bool move_state) {
+    if (!pc_conv || !pos || !state || pc_seq.size() < pos) return nullptr;
+    const size_t db = dfl_park_bytes(pos), need = kept_kv_bytes(pos);
     // a pooled buffer of a dropped state (smallest that fits), else a new one (the pool keeps no more buffers than states)
     auto & pool = *park_pool_;
     size_t pick = pool.size();
@@ -1995,28 +2003,45 @@ std::unique_ptr<StateBlob> Qwen35Engine::kept_blob(bool move_state, bool sys) {
     if (pick < pool.size()) { kb = std::move(pool[pick]); pool.erase(pool.begin() + long(pick)); }
     else { if (!pool.empty()) pool.erase(pool.begin()); kb = {need, std::make_unique<HostBuf>(need)}; }
     char * h = static_cast<char *>(kb.buf->p);
-    kv_kept_rows(h, pc_snap, true);
+    kv_kept_rows(h, pos, true);
     for (size_t l = 0; db && l < dfl_kc.size(); ++l) {  // the drafter's cache, so a resumed conversation drafts as before
         ck(cudaMemcpyAsync(h, dfl_kc[l].p, db, cudaMemcpyDeviceToHost, stream)), h += db;
         ck(cudaMemcpyAsync(h, dfl_vc[l].p, db, cudaMemcpyDeviceToHost, stream)), h += db;
     }
     sync_ck();
     auto b = std::make_unique<StateBlob>();
-    b->meta.conv = pc_conv; b->meta.positions = pc_snap;
-    b->meta.tokens.assign(pc_seq.begin(), pc_seq.begin() + pc_snap);
-    b->meta.layout = state_layout(pc_snap);
+    b->meta.conv = pc_conv; b->meta.positions = pos;
+    b->meta.tokens.assign(pc_seq.begin(), pc_seq.begin() + pos);
+    b->meta.layout = state_layout(pos);
     StatePart kv; kv.kind = StatePart::Kind::KvRows; kv.bytes = need;
     void * kp = kb.buf->p;
     kv.data = std::shared_ptr<void>(kp, ParkOwn{kb.buf.release(), kb.cap, park_pool_});
-    StatePart st; st.kind = StatePart::Kind::Recurrent;  // the recurrent state at snap (pc_copy's layout)
+    StatePart st; st.kind = StatePart::Kind::Recurrent;  // the recurrent state at pos (pc_copy's layout)
     st.bytes = (conv_state.size() / NSLOT) * (conv_bytes() + rec_bytes());
-    HostBuf * state = nullptr;
-    if (move_state) state = pc_host.release();
-    else { state = new HostBuf(st.bytes); std::memcpy(state->p, pc_host->p, st.bytes); }
-    void * sp = state->p;
-    st.data = std::shared_ptr<void>(sp, ParkOwn{state, 0, nullptr});
+    HostBuf * keep = nullptr;
+    if (move_state) keep = state.release();
+    else { keep = new HostBuf(st.bytes); std::memcpy(keep->p, state->p, st.bytes); }
+    void * sp = keep->p;
+    st.data = std::shared_ptr<void>(sp, ParkOwn{keep, 0, nullptr});
     b->parts.push_back(std::move(kv)); b->parts.push_back(std::move(st));
     return b;
+}
+
+// The active slot's whole conversation -> the park, at its live end. park_out keeps only a boundary state (the last
+// message start or the system end), which is all a *multi-slot* server needs: the next turn of that conversation
+// resumes at the boundary and re-reads the turn it was in. With one slot there is no fork, so a side request that
+// shares nothing (a subagent with its own system prompt) would leave that boundary as the only thing to come back to
+// and the chat would re-read its whole body. Rows [0, pc_seq.size()) and the recurrent state there are exactly the
+// conversation, so its next turn resumes at the end and prefills only what arrived in between.
+void Qwen35Engine::park_live() {
+    if (!park_ || !pc_on || !pc_conv || !pc_live || pc_seq.empty()) return;
+    const uint32_t pos = uint32_t(pc_seq.size());
+    auto state = std::make_unique<HostBuf>((conv_state.size() / NSLOT) * (conv_bytes() + rec_bytes()));
+    pc_copy_dir(*state, true);  // the device recurrent state at the live end -> host
+    auto b = kept_blob_at(pos, state, true);
+    if (!b) return;
+    // a park that cannot take it leaves the conversation in the slot only, which is where it already is
+    (void)park_->put(std::move(*b));
 }
 
 void Qwen35Engine::restore_kept(StateBlob & b, bool take_state) {
@@ -2063,12 +2088,21 @@ void Qwen35Engine::park_swap(const std::vector<uint32_t> & prompt) {
     const uint32_t own = pc_shared(pc_seq, pc_live && !opt.exact, pc_snap, pc_sys, pc_anchor, prompt);
     uint64_t conv = 0;
     const uint32_t best = park_best(prompt, &conv);
+    // The slot is about to hold a different conversation, and the incoming prefill overwrites its rows past `own`.
+    // Keep the conversation it holds whole, at its live end: the kept boundaries (pc_snap / pc_sys) are coarser, and
+    // a request that shares nothing (a subagent with its own system prompt, own == 0) would leave only a boundary to
+    // come back to. A conversation that fits entirely in `own` needs no copy — its rows stay valid in place.
+    const bool whole = pc_live && !pc_seq.empty() && uint32_t(pc_seq.size()) > own;
+    if (whole) {
+        if (conv && best > own) park_->protect(conv);  // the state this request takes must survive the put below
+        park_live();
+    }
     if (!conv || best <= own) {
-        if (!own) park_out();  // a new conversation takes this slot: keep the one it held
+        if (!own && !whole) park_out();  // a new conversation takes this slot: keep the one it held
         return;
     }
-    park_->protect(conv);  // the slot's own state, parked next, must not take this one's space
-    park_out();
+    if (!whole) park_->protect(conv);  // the slot's own state, parked next, must not take this one's space
+    if (!whole) park_out();
     auto b = park_->take(conv, "");
     if (!b) { park_->release(conv); shared_convs_.erase(conv); return; }
     if (shared_convs_.count(conv)) {  // a lent state (share_kept): this slot gets a copy, the entry goes back for the next

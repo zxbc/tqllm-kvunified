@@ -56,8 +56,13 @@ the fork point.
   parent (e.g. a new single-turn question with a short shared system prompt) prefills from
   the start.
 - A fork needs the parent's slot plus one free slot for the branch: run with headroom in
-  `--np`. With `--np 1` nothing forks (there is no second slot), so the server behaves as
-  before on the paged store — set `--np 2` or more to branch.
+  `--np`. With `--np 1` nothing forks (there is no second slot) — but a single slot still keeps
+  conversations: a request that displaces the slot's conversation (a subagent with its own
+  system prompt, a side question) parks it whole, at its live end, and the conversation resumes
+  there when it returns, prefilling only what arrived in between. Size `--prompt-park-mb` above
+  one conversation's rows (roughly `tokens x 20 KB` at tq3) or the park refuses and the
+  conversation is re-read from its last kept boundary. The prompt cache must be on: at one slot
+  it is off by default, so pass `--prompt-cache on` (the load warns if it is missing).
 
 ```sh
 TQLLM_KV_SHARE=on tqserve --model models/model.gguf --kv-store paged \

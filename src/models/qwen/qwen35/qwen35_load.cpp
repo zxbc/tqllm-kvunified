@@ -455,6 +455,11 @@ void Qwen35Engine::alloc_seq_state() {
                                                              "rewrites old KV rows in place, a shared page must never change");
             std::fprintf(stderr, "tqllm: KV share: on (%s KV, %d slots): a request that shares a kept turn with an idle slot forks "
                                  "it instead of overwriting it (TQLLM_KV_SHARE)\n", kvs->name(), nslots);
+            // both paths that keep a conversation alive need the prompt cache: the fork (nslots >= 2) and the park
+            // (which is now also built for one slot). Without it nothing is kept, so nothing can be shared.
+            if (!pc_on)
+                std::fprintf(stderr, "tqllm: WARN KV share is on but the prompt cache is off, so no conversation state is kept "
+                                     "and nothing can fork or be parked: add --prompt-cache on\n");
         }
         KvGeometry g{attn_layers, size_t(kv_row_bytes(true)), size_t(kv_row_bytes(false)), kvs->page(context_),
                      host ? std::max<int64_t>(int64_t(context_) - host, staged ? 2048 : 0) : -1, staged};
