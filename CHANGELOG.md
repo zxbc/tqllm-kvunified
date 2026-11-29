@@ -17,8 +17,16 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - The fit report prints the paged KV pool's headroom: its device pages, the pages a full context takes, and how
   many more full-context resident conversations fit beyond the slots (a fork adds none — it aliases the parent's
   pages).
+- `--graph-cache 0`: run every step eagerly, never capture or replay a CUDA graph. Slower (decode is launch-bound),
+  but it isolates graph replay from the rest of the engine — the quickest way to tell whether a wrong answer or a
+  hang comes from a captured graph.
 
 ### Fixed
+- Branch sharing: a captured verify graph could be replayed for a slot whose page table a fork had just rebuilt
+  (`fill_kv_pages` allocates a new table). The graph keys named the step shape and the slot but not the table, so a
+  branch's first step could walk the previous conversation's page mapping and read pool-reused pages — silent wrong
+  answers on long agentic runs (deterministic, and only when a drafter plus concurrent requests lined the keys up).
+  The keys now carry a per-slot page-table generation, bumped whenever the table is rebuilt or the slot evicted.
 - Qwen3.8-27B with `--lora`: prompt chunks run the adapters as GEMMs (cuBLAS) instead of one row at a time (#81). GB10,
   the reporter's command line with the Hermes LoRA: prefill 567 -> 1251 tok/s (1412 without the adapter).
 - Streaming on `/v1/responses` and `/v1/messages`: the server sends a heartbeat event (`response.in_progress` / `ping`)

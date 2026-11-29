@@ -56,7 +56,8 @@ the fork point.
   parent (e.g. a new single-turn question with a short shared system prompt) prefills from
   the start.
 - A fork needs the parent's slot plus one free slot for the branch: run with headroom in
-  `--np`.
+  `--np`. With `--np 1` nothing forks (there is no second slot), so the server behaves as
+  before on the paged store — set `--np 2` or more to branch.
 
 ```sh
 TQLLM_KV_SHARE=on tqserve --model models/model.gguf --kv-store paged \
