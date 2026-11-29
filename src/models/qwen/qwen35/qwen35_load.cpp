@@ -541,6 +541,7 @@ void Qwen35Engine::alloc_seq_state() {
 }
 
 void Qwen35Engine::fill_kv_pages() {
+    ++kv_gen;  // the table's address changes here: every captured graph that baked it in is now stale
     const int64_t page = kv_seq->page();
     const bool paged = page < context_;  // flat: one page spans the whole context, the kernels read base() directly
     const int64_t npl = (context_ + page - 1) / page;  // logical pages this slot takes

@@ -538,6 +538,7 @@ void Qwen35Engine::dflash_step(const int * slots, int ns, bool * done) {
     for (const auto & g : segs) kv_track(g.pos, g.n);
     uint64_t key = batch_graph_seed(batch_topk, unsigned(sp)) ^ (uint64_t(qsa.mode) << 44) ^ (uint64_t(rows_all) << 47) ^ (uint64_t(feat_none) << 45);  // stash buffer baked in
     for (const auto & g : segs) key = (key ^ uint64_t((g.slot * 64 + g.n) * 4 + cur_of(g.slot) % NSLOT)) * 1099511628211ull;
+    for (const auto & g : segs) key = (key ^ uint64_t(kv_gen_of(g.slot) + 1)) * 1099511628211ull;  // paged table rebuilt
     if (qsa.mode && qsa.mass_left > 0) verify_body(col, int(context_));  // TQLLM_DEBUG=qsa_mass reads back per layer
     else ck(cudaGraphLaunch(cached_verify_graph(kGraphBatch, key, [&] { verify_body(col, int(context_)); }), stream));
     feat_none = false;

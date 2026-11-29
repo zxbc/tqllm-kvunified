@@ -581,6 +581,10 @@ private:
     static constexpr int NGEMM_BLAS = 128;  // columns from which projections dequantize to FP16 and run on cuBLAS
     static_assert(NVER >= 8 && NVER <= 16);
     int cur = 0;
+    // Bumped whenever this slot's paged KV table is rebuilt (fill_kv_pages, an eviction): captured graphs bake in the
+    // table's device address, and a fork replaces the branch slot's table, so the generation is part of every verify
+    // graph key — without it a step replayed a graph captured for the slot's previous store and read the wrong pages.
+    uint32_t kv_gen = 0;
     bf16 * conv_slot(uint32_t lin, int slot) { return conv_state[lin * NSLOT + (slot % NSLOT)].as<bf16>(); }
     void * rec_buf(uint32_t lin) { return rec_state[lin].p; }
     bool gdn_f16() const { return opt.gdn_state_f16; }  // --gdn-state f16
@@ -715,6 +719,7 @@ private:
         std::vector<Buf> conv_state, rec_state, dfl_kc, dfl_vc;
         cudaGraphExec_t dfl_graph = nullptr;
         int cur = 0;
+        uint32_t kv_gen = 0;  // the paged table's generation (see the member above); swapped with the slot's state
         SamplingParams samp;
         std::mt19937_64 rng{0};
         Gen gen;
@@ -740,6 +745,7 @@ private:
     std::vector<Buf> & conv_of(int s) { return s == active ? conv_state : parked[size_t(s)].conv_state; }
     std::vector<Buf> & rec_of(int s) { return s == active ? rec_state : parked[size_t(s)].rec_state; }
     int cur_of(int s) const { return s == active ? cur : parked[size_t(s)].cur; }
+    uint32_t kv_gen_of(int s) const { return s == active ? kv_gen : parked[size_t(s)].kv_gen; }
     std::vector<Buf> & dkc_of(int s) { return s == active ? dfl_kc : parked[size_t(s)].dfl_kc; }
     std::vector<Buf> & dvc_of(int s) { return s == active ? dfl_vc : parked[size_t(s)].dfl_vc; }
     bool wide_mm = false;                          // mm_h: chunk columns by the format's batch width (batched drafts)
@@ -1045,11 +1051,13 @@ public:
             h_rpos[1] = pos_host[1] - gen.rdelta;
             ck(cudaMemcpyAsync(v_rpos.p, h_rpos, 2 * sizeof(int), cudaMemcpyHostToDevice, stream));
         }
-        // captured graphs bake in the slot's cache and state pointers, so the slot is part of the key
-        const uint64_t key = (uint64_t(n) << 40) | (uint64_t(cur) << 32) | bucket | (uint64_t(n > NVER && prefill_final) << 63) |
-                             (uint64_t(sampling()) << 62) | (uint64_t(active) << 54) | (uint64_t(tree_step) << 53) |
-                             (uint64_t(sp) << 52) | (uint64_t(qsa.mode) << 50) | (uint64_t(rows_all) << 61) |
-                             (uint64_t(feat_none) << 46);
+        // captured graphs bake in the slot's cache and state pointers, so the slot is part of the key; the paged KV
+        // table's address is baked in too and a fork rebuilds it, so its generation is part of the key as well
+        uint64_t key = (uint64_t(n) << 40) | (uint64_t(cur) << 32) | bucket | (uint64_t(n > NVER && prefill_final) << 63) |
+                       (uint64_t(sampling()) << 62) | (uint64_t(active) << 54) | (uint64_t(tree_step) << 53) |
+                       (uint64_t(sp) << 52) | (uint64_t(qsa.mode) << 50) | (uint64_t(rows_all) << 61) |
+                       (uint64_t(feat_none) << 46);
+        key = (key ^ uint64_t(kv_gen)) * 1099511628211ull;
         if (qsa.mode && qsa.mass_left > 0) {
             verify_body(n, int(bucket));
         } else if (stage_prof && n <= NVER && !mm_chunk && segs.empty()) {
@@ -1638,6 +1646,7 @@ public:
         for (const auto & g : segs) kv_track(g.pos, g.n);
         uint64_t key = 0x9E3779B97F4A7C15ull ^ (uint64_t(sp) << 40) ^ (uint64_t(qsa.mode) << 44);
         for (const auto & g : segs) key = (key ^ uint64_t((g.slot * 64 + g.n) * 4 + cur_of(g.slot) % NSLOT)) * 1099511628211ull;
+        for (const auto & g : segs) key = (key ^ uint64_t(kv_gen_of(g.slot) + 1)) * 1099511628211ull;  // paged table rebuilt
         if (qsa.mode && qsa.mass_left > 0) verify_body(col, int(context_));  // TQLLM_DEBUG=qsa_mass reads back per layer
         else ck(cudaGraphLaunch(cached_verify_graph(kGraphBatch, key, [&] { verify_body(col, int(context_)); }), stream));
         const size_t ncol = static_cast<size_t>(col);

@@ -538,6 +538,7 @@ void Qwen35Engine::swap_seq(SeqState & s) {
     std::swap(dfl_vc, s.dfl_vc);
     std::swap(dfl_graph, s.dfl_graph);
     std::swap(cur, s.cur);
+    std::swap(kv_gen, s.kv_gen);
     std::swap(samp, s.samp);
     std::swap(rng, s.rng);
     std::swap(gen, s.gen);
@@ -2284,6 +2285,7 @@ void Qwen35Engine::evict_active_slot() {
     kv_seq = kv_store_policy(opt.kv_store)->make(*kv_pool, context_);  // empty store; the next request takes the pages back
     kv_pages = Buf();
     kv_table_h.clear();
+    ++kv_gen;  // the table is gone: graphs captured for it must not be replayed (the take-back bumps again)
     for (auto & k : key_cache) k.pages = nullptr;
     for (auto & v : value_cache) v.pages = nullptr;
 }
