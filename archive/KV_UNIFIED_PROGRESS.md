@@ -1039,3 +1039,19 @@ Bug hunt write-up: `docs/dev/bug-hunt-park-live-state.md`.
   boundary states, which are saved during the prefill where every commit is whole.
 - **Pending:** rebuild on the host and re-run `repro5` / `repro6`; expect turn 2 warm =
   `const b = 2;` at `reuse=1263/1291`.
+
+### Post-fix measurement: the park resumes the right end (2026-11-29)
+
+The rebuilt server answered the original repro correctly: turn 1 `reuse=0/1256 out=7`, a side request with its own
+system prompt displaces the slot, turn 2 `reuse=1263/1291 out=7` = `const b = 2;`, and the control arm without the
+side request gives the same. The pre-fix turn 2 was `out=35` with a refusal. The parked conversation now resumes at
+its true end.
+
+What still repeats: a 20-run loop of the same short prompt shows the park path at 14/20 correct vs the control's
+20/20. The 6 failures are the fork's known repeat/stop bug, not the old refusal — the model says the answer and
+then repeats it, and the monitor's request record shows the failing turns draft 21-141 tokens vs 7 for the clean
+ones. The restored drafter state occasionally seeds that bug; it is a separate follow-up from the park-state fix.
+
+Host note: the server's monitor reports an RTX 3090 (cc 8.6), so `defer` is off there and the `flush_pending()` line
+is a no-op on that host; the pre-fix binary was simply older than the rebuild. The line is still the right fix for
+the cc >= 10 host the deferred path belongs to.

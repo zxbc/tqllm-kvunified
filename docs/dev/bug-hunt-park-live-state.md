@@ -1,7 +1,8 @@
 # Bug hunt: the one-slot park resumes a stale recurrent state
 
-Status: fixed in `park_live` (`src/models/qwen/qwen35/qwen35_forward.cpp`). Needs a host rebuild and the
-`repro5` / `repro6` pair to confirm.
+Status: fixed in `park_live` (`src/models/qwen/qwen35/qwen35_forward.cpp`); confirmed on the rebuilt server
+(the original `repro5` / `repro6` pair now agrees). The separate repeat/stop bug the park path can still seed
+is noted at the end.
 
 ## Symptom
 
@@ -82,3 +83,34 @@ python3 /tmp/opencode/repro6.py   # control, unchanged
 
 A stronger check is the same pair with a long reply: the warm and cold turn 2 should agree up to sampling
 (`repro3b`), not just be non-garbage.
+
+## Post-fix measurement (rebuilt server, 2026-11-29)
+
+The rebuilt server answered the original repro correctly:
+
+| step | reuse | out | result |
+|---|---|---|---|
+| turn 1 | 0/1256 | 7 | `const a = 1;` |
+| side request (own system prompt) | 0/41 | 7 | displaces the slot |
+| turn 2 after the side request | 1263/1291 | 7 | `const b = 2;` |
+| turn 2, control without the side request | 1263/1291 | 7 | `const b = 2;` |
+
+The pre-fix turn 2 was `reuse=1263/1291 out=35` and a refusal. The warm and cold control arms both give
+`const b = 2;`, so the parked conversation now resumes at its true end.
+
+### What still repeats
+
+A 20-run loop of the same short prompt (park vs control, greedy) shows the park path is not yet as clean as the
+control: 14/20 correct vs 20/20. The 6 failures are not the old refusal — the model says the answer and then
+repeats it (`const b = 2;\nconst b = 2;`, `const b = 2;\n\n\nconst b = 2;`, or a long loop that hits
+`finish=length`). The monitor's request record shows the same signature as the fork's known repeat bug: the
+failing turns have `drafted` 21-141 vs 7 for the clean ones, i.e. the drafter proposes a repeated block and the
+verify accepts it. The control arm never shows it. So the park's restored state is now good enough to produce
+the right answer, but the restored drafter state still occasionally seeds the fork's repeat/stop bug — a
+separate follow-up from the park-state fix.
+
+### Note on the host
+
+The server's monitor reports an RTX 3090 (cc 8.6), so `defer` is off there and the `flush_pending()` line is a
+no-op on that host; the pre-fix binary was simply older than the rebuild. The line is still the right fix for
+the cc >= 10 host the deferred path belongs to (GB10 / DGX Spark), and it costs nothing where `defer` is off.
