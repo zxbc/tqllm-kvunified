@@ -12,6 +12,13 @@
 #   bash tools/launch/build-server.sh
 #   bash tools/launch/run-server.sh           # port 8080, see that script's header
 #
+# The binary directory is configured for /src inside the container, so never run
+# cmake or ninja on it from the host (CMake refuses the cached source path, ninja
+# tries to mkdir /src). The host tests need no CUDA: give them a build of their own
+# (CONTRIBUTING.md, "CPU-only build"):
+#   cmake -S . -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DTQLLM_CUDA=OFF
+#   cmake --build build-cpu -j && ctest --test-dir build-cpu -L cpu --output-on-failure
+#
 # Env:
 #   DOCKER [podman, else docker]  container CLI
 #   IMAGE  [nvidia/cuda:13.0.1-devel-ubuntu24.04]
