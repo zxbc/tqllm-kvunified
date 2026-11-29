@@ -945,3 +945,48 @@ place and the branch would fork slot 0 directly.
   (`--host 0.0.0.0`, log under `~/kvunify/logs`) and drive it from a plain-python client,
   so a sandbox can run the sequence over the published port; `kv-build-only.sh` rebuilds
   incrementally without ctest or the 0.8B model.
+
+### Host run 7 (2026-11-29): the full agentic script passes on the fixed build
+
+- Final binary (v1.8.4 + `kv_gen` keys): 7 forks, every answer exact (P1 = 19), no fork
+  refusals, no CUDA errors, VRAM 21618-22143 MB. A/B on the ON arm: S1 5.39/5.65 s (cold
+  prefill), S3 2.73/2.97 s (a branch resuming at the kept boundary).
+
+### One slot (`--np 1`): the park was unreachable, and it kept too little (2026-11-29)
+
+- **The production geometry is one slot.** `--np 1` with the whole 242144-token context in
+  one slot is what the launcher runs, and it is also the shape where the feature matters
+  most: one slot cannot fork (`free_slots >= 2` gates the fork in `scheduler.hpp`), so a
+  side request — a subagent with its own system prompt — has nowhere to go, and the only
+  thing that can preserve the main chat is the park.
+- **Measured baseline** (`kv-probe-ablate.sh sub`: np=1, ctx 13312, park 8 x 8192 MiB,
+  `--prompt-cache on`, drafter on; S1 then S2 = main's own next turn, then SUB = a
+  subagent with a different system prompt, then S3 = main continuing): S1 5.67 s, S2
+  0.16 s, SUB 2.57 s, **S3 5.97 s** — S3 is a full re-prefill of main's 10.4k tokens.
+  The log showed one `prompt cache:` line (S2's `10301 of 10342`) and no `admit key`
+  lines at all.
+- **Cause 1 — two gates excluded one slot.** `park_init` returned early for `slots < 2`,
+  so at np=1 `park_` was null and both `park_swap` and `park_out` returned immediately:
+  nothing was ever stored or restored. And `pc_on` defaults to `slots > 1 || kv_cmp`, so
+  at one slot the prompt cache itself was off unless `--prompt-cache on` was passed.
+- **Cause 2 — the park only ever stored a boundary.** `kept_blob` keeps `pc_snap` (the
+  start of the last message) or `pc_sys` (the end of the system message). A subagent with
+  its own system prompt covers 0 tokens of the slot's state, so main was parked at a
+  boundary and its last turn was lost even when the park did work.
+- **Fix (`f758616`):** `park_init` accepts one slot; `kept_blob` became
+  `kept_blob_at(pos, state, move)` so a blob can be taken at any position with the
+  recurrent state there; new `park_live()` copies rows `[0, pc_seq.size())` plus the
+  recurrent state at the live end (via `pc_copy_dir`) into the park; `park_swap` calls it
+  whenever the incoming prompt covers less than the live conversation
+  (`pc_seq.size() > own`), protecting the state it is about to take first, and leaves a
+  conversation that fits entirely in `own` alone (its rows stay valid in place). The load
+  now warns when `TQLLM_KV_SHARE=on` runs with the prompt cache off.
+- **Verified on the host** (same `sub` probe, rebuilt): S1 6.78 s, S2 0.63 s, SUB 3.57 s,
+  **S3 0.33 s** and the right answer (96). The restore is a ~830 MB host->device copy plus
+  the ~100-token prefill, so ~0.2-0.3 s is the floor at this size. SUB stays cold, as it
+  must: it shares no system prompt, so it genuinely has nothing to reuse.
+- **Sizing:** `--prompt-park-mb` must exceed one whole conversation (the park's spaces are
+  sized for `context / 2` and allocated per use; at tq3 a conversation costs roughly
+  20 KB/token, so 242k tokens is ~4.8 GB). The launcher uses 16384.
+- **Open follow-up:** at np >= 2 `park_swap` still parks only boundary states for a
+  divergent request — the fork covers that case, so it is a smaller win, not a bug.
