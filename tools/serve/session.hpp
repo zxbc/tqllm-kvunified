@@ -606,7 +606,7 @@ struct DecodeResult {
     std::string reasoning;  // thinking text (before </think>) when the request thinks
     std::vector<ToolCall> tool_calls;
     uint32_t prompt_tokens = 0;
-    uint32_t reused = 0;  // prompt tokens resumed from a kept / forked state (the scheduler's admission value)
+    uint32_t reused = 0;  // prompt tokens the prefill resumed from a kept state (P0); admission's estimate when the engine reports none
     uint32_t completion_tokens = 0;
     std::vector<uint32_t> token_ids;  // generated ids before EOS, when the request set return_token_ids
     // engine timings (llama.cpp `timings` fields): prefill / decode wall time, speculative drafts proposed / accepted
@@ -973,6 +973,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         uint64_t st[5] = {};
         finish(tokenizer, req, model.spec_finish(st), result);
         set_timings(result, st);
+        result.reused = model.prefill_reused(0);  // np = 1 has no scheduler admission: the prefill reports its own P0
         return result;
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -1491,6 +1492,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     uint64_t st[5] = {};
     finish(tokenizer, req, model.spec_finish(st), result);
     set_timings(result, st);
+    result.reused = model.prefill_reused(0);  // np = 1 has no scheduler admission: the prefill reports its own P0
     return result;
 }
 

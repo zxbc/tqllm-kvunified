@@ -85,4 +85,16 @@ inline std::string image_mismatch(const std::vector<ImageKey> & kept, const std:
     return {};
 }
 
+// The keys of one side, for TQLLM_DEBUG=pcimg: " at=60 24x24 h=0f3c..." per image ("" for none). One line per request
+// names what the slot kept and what the request carried, so a refused resume is readable without the model's state.
+inline std::string image_keys_text(const std::vector<ImageKey> & keys) {
+    std::string s;
+    for (const auto & k : keys) {
+        char h[17];
+        std::snprintf(h, sizeof h, "%016llx", static_cast<unsigned long long>(k.hash));
+        s += " at=" + std::to_string(k.at) + " " + std::to_string(k.nx) + "x" + std::to_string(k.ny) + " h=" + h;
+    }
+    return s;
+}
+
 }  // namespace tqllm

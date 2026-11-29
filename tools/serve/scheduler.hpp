@@ -206,7 +206,9 @@ private:
         uint64_t st[5] = {};
         finish(tokenizer_, job->req, model_.spec_finish(st), job->result);
         set_timings(job->result, st);
-        job->result.reused = job->reused;
+        // the prefill's own P0 is the truth (admission's estimate is only what it expected): a request admitted on a
+        // free slot with nothing reused can still resume at a boundary the engine found
+        job->result.reused = std::max(job->reused, model_.prefill_reused(s));
         {  // what the router reads: this slot now holds the conversation; measured rates for the cost model
             std::lock_guard<std::mutex> lock(mutex_);
             const auto & r = job->result;

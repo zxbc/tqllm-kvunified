@@ -26,8 +26,9 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   but it isolates graph replay from the rest of the engine — the quickest way to tell whether a wrong answer or a
   hang comes from a captured graph.
 - `timings.prompt_reused` in the chat / completion response: the prompt tokens a request resumed from a kept state
-  (`timings.prompt_n` is the whole prompt), so a warm turn's reuse is visible without the server log. `TQLLM_DEBUG=pcimg`
-  prints each resume decision, and for every refused boundary the image that differs.
+  (`timings.prompt_n` is the whole prompt), so a warm turn's reuse is visible without the server log. It is reported
+  for `--np 1` as well as the slot scheduler (both read the prefill's own resume position). `TQLLM_DEBUG=pcimg`
+  prints each resume decision — the images kept and the ones the request carried — and why a boundary was refused.
 
 ### Fixed
 - The prompt cache now resumes image prompts. An image is `nx * ny` copies of the image-pad token, so a cache keyed on

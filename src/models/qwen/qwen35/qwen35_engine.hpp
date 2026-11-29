@@ -249,7 +249,12 @@ public:
         };
         const bool dbg = verbose && tqllm::debug_on("pcimg");
         auto usable = [&](uint32_t n, const char * what) {
-            if (!shared(n)) return false;
+            if (!shared(n)) {
+                if (dbg && n)  // n == 0: the boundary was never kept, nothing to report
+                    std::fprintf(stderr, "tqllm: prompt cache: %s boundary %u not shared (kept %zu tokens, prompt %u)\n", what, n,
+                                 seq.size(), P);
+                return false;
+            }
             if (images_share(keys, imgs, n)) return true;
             if (dbg) std::fprintf(stderr, "tqllm: prompt cache: %s boundary %u refused: %s\n", what, n,
                                   image_mismatch(keys, imgs, n).c_str());

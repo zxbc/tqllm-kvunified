@@ -252,6 +252,11 @@ uint32_t Qwen35Engine::pc_match(const std::vector<uint32_t> & prompt, const std:
     if (tqllm::debug_on("pcimg"))
         std::fprintf(stderr, "tqllm: prompt cache: %zu image(s) in the request, %zu kept; resume at %u (%s)\n", imgs.size(),
                      pc_img.size(), best, which == 1 ? "live" : which == 2 ? "last message" : which == 3 ? "turn anchor" : which == 4 ? "system end" : "none");
+    if (tqllm::debug_on("pcimg") && (!imgs.empty() || !pc_img.empty())) {
+        const std::string kept = image_keys_text(pc_img), req = image_keys_text(imgs);
+        std::fprintf(stderr, "tqllm: prompt cache: images kept:%s | request:%s\n", kept.empty() ? " none" : kept.c_str(),
+                     req.empty() ? " none" : req.c_str());
+    }
     if (!best) return 0;
     if (which == 1) return best;  // the live state is already at the end
     if (pend_k) set_pending(0);   // the state being replaced has a deferred path
@@ -2099,6 +2104,9 @@ void Qwen35Engine::park_swap(const std::vector<uint32_t> & prompt, const std::ve
     // a request that shares nothing (a subagent with its own system prompt, own == 0) would leave only a boundary to
     // come back to. A conversation that fits entirely in `own` needs no copy — its rows stay valid in place.
     const bool whole = pc_live && !pc_seq.empty() && uint32_t(pc_seq.size()) > own;
+    if (tqllm::debug_on("pcimg") && (own || best))
+        std::fprintf(stderr, "tqllm: prompt cache: park swap: slot keeps %u, park holds %u; %s\n", own, best,
+                     (!conv || best <= own) ? "keep the slot's state" : "restore the park's conversation");
     if (whole) {
         if (conv && best > own) park_->protect(conv);  // the state this request takes must survive the put below
         park_live();
