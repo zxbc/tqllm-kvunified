@@ -6,6 +6,11 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ## Unreleased
 
 ### Added
+- `tools/launch/build-server.sh` and `tools/launch/run-server.sh`: build `tqserve` inside the CUDA devel image
+  (the checkout mounted read-only, the arch taken from the GPU, `DOCKER`/`IMAGE`/`ARCH`/`JOBS`/`BUILD` knobs) and
+  serve it on port 8080 with branch sharing armed — one command each, no compiler, CMake or CUDA toolkit on the
+  host. `run-server.sh` keeps the production model, drafter, template and sampling, takes `NP`, `SLOT_CTX`, `KV`,
+  `KVSTORE`, `SHARE`, `PARK_MB`, `MODELS`, `PORT` from the environment, and `stop` removes the container.
 - `TQLLM_KV_SHARE=on` (Qwen3.5 / 3.8 dense, `--kv-store paged` or `tiered`): branch-sharing KV. When a new request
   shares a kept turn with an idle conversation and reusing it beats a cold prefill, the server forks it into a free
   slot — the branch aliases the parent's KV pages and resumes at the kept position, re-prefilling only its own

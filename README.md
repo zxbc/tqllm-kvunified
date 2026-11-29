@@ -171,6 +171,16 @@ cmake --build build --target tqserve -j4
 Open **[localhost:8086](http://localhost:8086/)** for the monitor. Applications use
 the same server at `http://localhost:8086/v1`.
 
+No compiler on the host, or a container-only setup? The repo ships a container build and a launcher for the
+server it produces:
+
+```sh
+bash tools/launch/build-server.sh    # -> build/tqserve, built for this GPU (the checkout is mounted read-only)
+bash tools/launch/run-server.sh      # port 8080: one slot, 242144 tokens, branch sharing on
+```
+
+Both take their settings from their headers (`NP`, `SLOT_CTX`, `MODELS`, `PARK_MB`, `PORT`, `ARCH`, ...).
+
 Prefer Docker? The prebuilt image (x86-64 and arm64) runs the same server:
 
 ```sh
