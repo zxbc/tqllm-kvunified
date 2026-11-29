@@ -103,7 +103,8 @@ echo "   arch   $ARCH"
 echo "   build  $BUILD"
 
 # label=disable: the checkout keeps its host labels (nothing is relabelled), which
-# is what a rootless container needs on an SELinux host such as Fedora.
+# is what a rootless container needs on an SELinux host such as Fedora. The GPU is
+# passed only for a native-arch build (an explicit arch needs no device).
 GPU=()
 case "$ARCH" in *native*) if [ "$DOCKER" = docker ]; then GPU=(--gpus all); else GPU=(--device nvidia.com/gpu=all); fi ;; esac
 "$DOCKER" run --rm \

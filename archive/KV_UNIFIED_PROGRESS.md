@@ -998,3 +998,19 @@ place and the branch would fork slot 0 directly.
 - **Open follow-up:** at np >= 2 `park_swap` still parks only boundary states for a
   divergent request that a fork does not take — the fork covers the common case, so it
   is a smaller win, not a bug.
+
+### Shipping it: the launch scripts are in the repo (2026-11-29)
+
+- The host-side one-offs (`kv-build-only.sh`, `tqllm-kvshare.sh`, both living under
+  `$HOME` on the test box) are now `tools/launch/build-server.sh` and
+  `tools/launch/run-server.sh`, so a plain clone is enough: build, then serve. Both derive
+  the repo root from their own path, so the checkout can sit anywhere.
+- The build mounts the checkout **read-only** at `/src` and only the binary directory
+  writable at `/src/build` (a build cannot modify the sources), takes the CUDA arch from the
+  GPU, installs only what the devel image lacks, and reconfigures instead of failing when
+  the build dir was configured for another source path. `label=disable` keeps an SELinux
+  host from relabelling the checkout.
+- The run script mounts only the binary's directory and the model dir, and keeps the
+  production line verbatim (model, drafter, template, sampling) with `--kv-store paged`,
+  `TQLLM_KV_SHARE=on`, the park and `--prompt-cache on`; `NP=1` / 242144 tokens by default,
+  which is the geometry the one-slot park fix exists for.
