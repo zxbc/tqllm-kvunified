@@ -4,7 +4,6 @@
 #include "prompt_park.hpp"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -26,29 +25,18 @@ public:
         const size_t need = blob.bytes();
         const bool device = std::any_of(blob.parts.begin(), blob.parts.end(), [](const StatePart & p) { return p.memory != StatePart::Memory::Host; });
         if (device || (opt_.byte_budget && need > opt_.byte_budget) ||
-            (opt_.directory && !opt_.directory->claim(conv, opt_.box))) {
-            std::fprintf(stderr, "tqllm: park put REFUSED (conv %llu need %zu budget %zu device %d)\n",
-                         (unsigned long long)(conv), need, opt_.byte_budget, int(device));
-            ++st_.refused; return Put::Refused;
-        }
+            (opt_.directory && !opt_.directory->claim(conv, opt_.box))) { ++st_.refused; return Put::Refused; }
         const bool had = park_.where(conv) >= 0;
         if (opt_.byte_budget) {  // make room by the park's own order (dead first, then live unprotected), never the conversation itself
             size_t freed_own = had ? slots_[size_t(park_.where(conv))]->bytes() : 0;
             while (st_.bytes - freed_own + need > opt_.byte_budget) {
                 const int v = park_.victim(conv);
-                if (v < 0) {
-                    std::fprintf(stderr, "tqllm: park put NO-ROOM by budget (conv %llu need %zu stored %zu budget %zu, every other space protected)\n",
-                                 (unsigned long long)(conv), need, st_.bytes, opt_.byte_budget);
-                    ++st_.no_room; release_if_new(conv, had); return Put::NoRoom;
-                }
+                if (v < 0) { ++st_.no_room; release_if_new(conv, had); return Put::NoRoom; }
                 drop_space(v);
             }
         }
         const int s = park_.park(conv);
-        if (s < 0) {
-            std::fprintf(stderr, "tqllm: park put NO-ROOM full (conv %llu: all %zu spaces in use and protected)\n", (unsigned long long)(conv), slots_.size());
-            ++st_.no_room; release_if_new(conv, had); return Put::NoRoom;
-        }
+        if (s < 0) { ++st_.no_room; release_if_new(conv, had); return Put::NoRoom; }
         if (slots_[size_t(s)]) {  // replaced its own older state, or took another conversation's space
             const uint64_t was = slots_[size_t(s)]->meta.conv;
             if (was != conv) { (retired_.count(was) ? st_.dead_overwritten : st_.live_evicted)++; forget(was); }
@@ -56,8 +44,6 @@ public:
         }
         retired_.erase(conv);
         st_.bytes += need;
-        std::fprintf(stderr, "tqllm: park put stored conv %llu in space %d (positions %u, %zu bytes; total %zu of %zu, spaces %zu)\n",
-                     (unsigned long long)(conv), s, blob.meta.positions, need, st_.bytes, opt_.byte_budget, slots_.size());
         if (opt_.directory) opt_.directory->announce(conv, opt_.box, blob.meta.positions, need, blob.meta.layout);
         slots_[size_t(s)] = std::make_unique<StateBlob>(std::move(blob));
         seq_[size_t(s)] = ++clock_;

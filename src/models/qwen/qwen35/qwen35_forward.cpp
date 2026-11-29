@@ -2168,20 +2168,9 @@ void Qwen35Engine::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
         if (pc_snap) {
             auto b = kept_blob(true);
             if (b) {
-                const size_t blob_bytes = b->bytes();
                 const std::shared_ptr<void> state = b->parts[1].data;  // kept: a state the park cannot take stays with the slot
                 const auto put = park_ ? park_->put(std::move(*b)) : ConversationStateStore::Put::Refused;
                 if (put == ConversationStateStore::Put::NoRoom || put == ConversationStateStore::Put::Refused) {
-                    if (park_) {
-                        const auto ps = park_->stats();
-                        std::fprintf(stderr,
-                                     "tqllm: fork_state park refusal detail: branch conv %llu snap %u blob %zu bytes, put %d; "
-                                     "park stored %llu replaced %llu taken %llu no_room %llu refused %llu bytes %zu\n",
-                                     (unsigned long long)(pc_conv), pc_snap, blob_bytes, int(put), (unsigned long long)(ps.stored),
-                                     (unsigned long long)(ps.replaced), (unsigned long long)(ps.taken), (unsigned long long)(ps.no_room),
-                                     (unsigned long long)(ps.refused), ps.bytes);
-                    } else
-                        std::fprintf(stderr, "tqllm: fork_state park refusal detail: no park (park_ null)\n");
                     auto * own = std::get_deleter<ParkOwn>(state);
                     pc_host.reset(own->buf); own->buf = nullptr;
                     throw std::runtime_error("fork_state: no room in the park for the branch's kept state");
