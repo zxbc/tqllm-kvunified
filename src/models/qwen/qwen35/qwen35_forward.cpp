@@ -244,18 +244,19 @@ void Qwen35Engine::pc_copy(bool save, int which) {  // recurrent state of slot c
     pc_copy_dir(*buf, save);
 }
 
-uint32_t Qwen35Engine::pc_match(const std::vector<uint32_t> & prompt) {
+uint32_t Qwen35Engine::pc_match(const std::vector<uint32_t> & prompt, const std::vector<ImageKey> & imgs) {
     // exact: resume only at a kept prefill state; the live state's last tokens came from decode steps, whose numbers
     // differ from a prefill of the same tokens
-    const uint32_t n = pc_shared(pc_seq, pc_live && !opt.exact, pc_snap, prompt);
-    const uint32_t na = pc_shared(pc_seq, false, pc_anchor, prompt), ns = pc_shared(pc_seq, false, pc_sys, prompt);
-    if (std::max(na, ns) > n) {  // the prompt parts before the last-message state: resume at the turn anchor or the system end
-        if (pend_k) set_pending(0);
-        pc_copy(false, na >= ns ? pc_turn : pc_system);
-        return na >= ns ? pc_anchor : pc_sys;
-    }
-    if (!n || (pc_live && n == pc_seq.size())) return n;
-    if (pend_k) set_pending(0);  // the live state's deferred path is discarded with it
+    int which = 0;
+    const uint32_t best = pc_best(pc_seq, pc_live && !opt.exact, pc_snap, pc_sys, pc_anchor, pc_img, prompt, imgs, &which);
+    if (tqllm::debug_on("pcimg"))
+        std::fprintf(stderr, "tqllm: prompt cache: %zu image(s) in the request, %zu kept; resume at %u (%s)\n", imgs.size(),
+                     pc_img.size(), best, which == 1 ? "live" : which == 2 ? "last message" : which == 3 ? "turn anchor" : which == 4 ? "system end" : "none");
+    if (!best) return 0;
+    if (which == 1) return best;  // the live state is already at the end
+    if (pend_k) set_pending(0);   // the state being replaced has a deferred path
+    if (which == 3) { pc_copy(false, pc_turn); return pc_anchor; }
+    if (which == 4) { pc_copy(false, pc_system); return pc_sys; }
     pc_copy(false);
     return pc_snap;
 }
@@ -546,6 +547,7 @@ void Qwen35Engine::swap_seq(SeqState & s) {
     std::swap(pc_live, s.pc_live);
     std::swap(pc_snap, s.pc_snap);
     std::swap(pc_seq, s.pc_seq);
+    std::swap(pc_img, s.pc_img);
     std::swap(pc_host, s.pc_host);
     std::swap(pc_sys, s.pc_sys);
     std::swap(pc_sys_host, s.pc_sys_host);
@@ -1719,7 +1721,7 @@ void Qwen35Engine::set_prompt_images(const std::vector<PromptImage> & ims) {
     for (const auto & im : ims) {
         const size_t nt = size_t(im.nx) * size_t(im.ny);
         tqllm_cuda::f32_to_bf16(im.emb, mm_img.as<bf16>() + r0 * size_t(H), int64_t(nt) * H, stream);
-        mm_pending.push_back({im.at, im.nx, im.ny, r0});
+        mm_pending.push_back({im.at, im.nx, im.ny, r0, im.hash});
         r0 += nt;
     }
     sync_ck();
@@ -1903,7 +1905,7 @@ void Qwen35Engine::park_init(int slots) {
                  double(per) * n / 1e9, cap);
 }
 
-uint32_t Qwen35Engine::park_best(const std::vector<uint32_t> & prompt, uint64_t * conv) const {
+uint32_t Qwen35Engine::park_best(const std::vector<uint32_t> & prompt, const std::vector<ImageKey> & imgs, uint64_t * conv) const {
     uint32_t best = 0;
     if (conv) *conv = 0;
     if (!park_) return 0;
@@ -1912,7 +1914,7 @@ uint32_t Qwen35Engine::park_best(const std::vector<uint32_t> & prompt, uint64_t 
         if (lora_n && (m.layout.size() < tag.size() || m.layout.compare(m.layout.size() - tag.size(), tag.size(), tag) != 0))
             return;  // built with other LoRA scales
         const uint32_t n = pc_shared(m.tokens, false, m.positions, prompt);
-        if (n > best) { best = n; if (conv) *conv = m.conv; }
+        if (n > best && images_share(m.images, imgs, n)) { best = n; if (conv) *conv = m.conv; }
     });
     return best;
 }
@@ -2012,6 +2014,7 @@ std::unique_ptr<StateBlob> Qwen35Engine::kept_blob_at(uint32_t pos, std::unique_
     auto b = std::make_unique<StateBlob>();
     b->meta.conv = pc_conv; b->meta.positions = pos;
     b->meta.tokens.assign(pc_seq.begin(), pc_seq.begin() + pos);
+    for (const auto & im : pc_img) if (im.at < pos) b->meta.images.push_back(im);  // the images inside the kept prefix
     b->meta.layout = state_layout(pos);
     StatePart kv; kv.kind = StatePart::Kind::KvRows; kv.bytes = need;
     void * kp = kb.buf->p;
@@ -2057,6 +2060,7 @@ void Qwen35Engine::restore_kept(StateBlob & b, bool take_state) {
     }
     sync_ck();
     pc_seq = b.meta.tokens;
+    pc_img = b.meta.images;  // the images the restored prefix was built from
     pc_snap = snap;
     pc_sys = pc_anchor = 0;  // the rows past the restored ones may belong to the slot's previous conversation
     pc_live = false;
@@ -2083,11 +2087,13 @@ void Qwen35Engine::park_out() {
 
 // before a request on the active slot: if a parked conversation shares more of the prompt than the slot's own, the slot's
 // state is parked and that one comes back (KV rows; its recurrent state at snap is restored by pc_match as usual)
-void Qwen35Engine::park_swap(const std::vector<uint32_t> & prompt) {
+void Qwen35Engine::park_swap(const std::vector<uint32_t> & prompt, const std::vector<ImageKey> & imgs) {
     if (!park_) return;
-    const uint32_t own = pc_shared(pc_seq, pc_live && !opt.exact, pc_snap, pc_sys, pc_anchor, prompt);
+    const uint32_t own = pc_best(pc_seq, pc_live && !opt.exact, pc_snap, pc_sys, pc_anchor, pc_img, prompt, imgs);
     uint64_t conv = 0;
-    const uint32_t best = park_best(prompt, &conv);
+    const uint32_t best = park_best(prompt, imgs, &conv);
+    if (tqllm::debug_on("pcimg") && conv && best > own)
+        std::fprintf(stderr, "tqllm: prompt cache: the park holds %u tokens of this prompt (slot has %u)\n", best, own);
     // The slot is about to hold a different conversation, and the incoming prefill overwrites its rows past `own`.
     // Keep the conversation it holds whole, at its live end: the kept boundaries (pc_snap / pc_sys) are coarser, and
     // a request that shares nothing (a subagent with its own system prompt, own == 0) would leave only a boundary to
@@ -2119,15 +2125,22 @@ void Qwen35Engine::park_swap(const std::vector<uint32_t> & prompt) {
 
 // the active slot's kept state, copied into the park under its own key so every slot can resume from it (tqserve lends
 // it when requests with one long shared prefix arrive together); retired, so it is the first state dropped for room
-bool Qwen35Engine::share_kept(const std::vector<uint32_t> & prompt) {
-    // the kept state that covers more of the requesting prompt: the last-message one, or the system-message one
-    const bool sys = pc_shared(pc_seq, false, pc_sys, prompt) > pc_shared(pc_seq, false, pc_snap, prompt);
+bool Qwen35Engine::share_kept(const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) {
+    // the kept state that covers more of the requesting prompt: the last-message one, or the system-message one; only
+    // one whose images match (a state built from another image cannot serve this prompt)
+    const std::vector<ImageKey> imgs = image_keys(images);
+    const bool snap_ok = pc_snap && pc_shared(pc_seq, false, pc_snap, prompt) == pc_snap && images_share(pc_img, imgs, pc_snap);
+    const bool sys_ok = pc_sys && pc_shared(pc_seq, false, pc_sys, prompt) == pc_sys && images_share(pc_img, imgs, pc_sys);
+    const bool sys = (sys_ok ? pc_sys : 0) > (snap_ok ? pc_snap : 0);
+    if (!(sys ? sys_ok : snap_ok)) return false;
     const uint32_t at = sys ? pc_sys : pc_snap;
     if (!park_ || !pc_on || !at || pc_seq.size() < at) return false;
+    std::vector<ImageKey> want;
+    for (const auto & im : imgs) if (im.at < at) want.push_back(im);
     const std::vector<uint32_t> kept(pc_seq.begin(), pc_seq.begin() + at);
-    for (uint64_t c : shared_convs_) {  // already lent (the same tokens, the same LoRA scales)
+    for (uint64_t c : shared_convs_) {  // already lent (the same tokens, the same images, the same LoRA scales)
         bool same = false;
-        park_->for_each([&](const StateMeta & m) { if (m.conv == c && m.positions == at && m.tokens == kept && m.layout == state_layout(at)) same = true; });
+        park_->for_each([&](const StateMeta & m) { if (m.conv == c && m.positions == at && m.tokens == kept && m.images == want && m.layout == state_layout(at)) same = true; });
         if (same) return true;
     }
     auto b = kept_blob(false, sys);
@@ -2194,6 +2207,7 @@ void Qwen35Engine::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
     // the parent's store and sequence: valid after the swap below (the store object moves to the park, not away)
     KvStore & parent = *kv_seq;
     const std::vector<uint32_t> seq = pc_seq;
+    const std::vector<ImageKey> imgs = pc_img;  // the branch keeps the parent's prefix: its images are the same
     select_slot(branch_slot);
     if (!gen.done) throw std::runtime_error("fork_state: the branch slot has a running request");
     // the branch's own kept state goes to the park first (the fork replaces its store); a park with no room refuses
@@ -2239,6 +2253,7 @@ void Qwen35Engine::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
     pc_live = false;
     pc_snap = pc_sys = pc_anchor = 0;
     pc_seq = seq;
+    pc_img = imgs;
     pc_conv = ++conv_clock;  // a new conversation of its own
     if (which == pc_system) pc_sys = pos;
     else if (which == pc_turn) pc_anchor = pos;
@@ -2251,12 +2266,14 @@ void Qwen35Engine::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
 // on a paged store. A prompt that matches the stored conversation up to the shorter of the two is that conversation
 // itself (a rerun of an earlier prompt, or the next turn past the stored reply) and takes the slot in place: only a
 // prompt that diverges from the stored conversation forks.
-uint32_t Qwen35Engine::fork_pos(int s, const std::vector<uint32_t> & prompt) const {
+uint32_t Qwen35Engine::fork_pos(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const {
     if (!kv_share) return 0;  // sharing off: the scheduler takes the park path instead (admission's share_source)
     if (!pc_on || s < 0 || s >= nslots) return 0;
     const bool live = s == active;
     const auto & q = parked[size_t(s)];
     const std::vector<uint32_t> & seq = live ? pc_seq : q.pc_seq;
+    const std::vector<ImageKey> & keys = live ? pc_img : q.pc_img;
+    const std::vector<ImageKey> imgs = image_keys(images);
     const uint32_t snap = live ? pc_snap : q.pc_snap;
     const uint32_t sys = live ? pc_sys : q.pc_sys;
     const uint32_t anchor = live ? pc_anchor : q.pc_anchor;
@@ -2268,7 +2285,7 @@ uint32_t Qwen35Engine::fork_pos(int s, const std::vector<uint32_t> & prompt) con
     if (match && std::equal(seq.begin(), seq.begin() + match, prompt.begin())) return 0;  // its own conversation (rerun or next turn)
     auto fits = [&](uint32_t n, const HostBuf * host) {
         return host && n > 0 && n < uint32_t(prompt.size()) && n <= seq.size() &&
-               std::equal(seq.begin(), seq.begin() + n, prompt.begin());
+               std::equal(seq.begin(), seq.begin() + n, prompt.begin()) && images_share(keys, imgs, n);
     };
     uint32_t best = 0;
     if (fits(snap, hs)) best = snap;
@@ -2317,13 +2334,18 @@ void Qwen35Engine::evict_active_slot() {
 // state must resume exactly) or a parked one, as a copy; this box keeps it until release_state
 std::unique_ptr<StateBlob> Qwen35Engine::export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) {
     if (!pc_on) return nullptr;
+    // the peer's request names no images: a state whose prefix holds one is not exported (the peer could not prove
+    // it is the same image); the peer router then prices a re-prefill instead
+    const std::vector<ImageKey> no_images;
     uint32_t best = 0; int slot = -1;
     for (int s = 0; s < nslots; ++s) {
-        const uint32_t n = s == active ? pc_shared(pc_seq, false, pc_snap, prompt) : pc_shared(parked[size_t(s)].pc_seq, false, parked[size_t(s)].pc_snap, prompt);
-        if (n > best) { best = n; slot = s; }
+        const auto & q = parked[size_t(s)];
+        const uint32_t n = s == active ? pc_shared(pc_seq, false, pc_snap, prompt) : pc_shared(q.pc_seq, false, q.pc_snap, prompt);
+        const auto & keys = s == active ? pc_img : q.pc_img;
+        if (n > best && images_share(keys, no_images, n)) { best = n; slot = s; }
     }
     uint64_t conv = 0;
-    const uint32_t in_park = park_best(prompt, &conv);
+    const uint32_t in_park = park_best(prompt, no_images, &conv);
     if (in_park > best && conv) {  // a copy of the parked state; the park keeps it
         auto b = park_->take(conv, entity);
         if (!b) return nullptr;
@@ -2359,7 +2381,7 @@ void Qwen35Engine::release_state(uint64_t conv) {
     for (int s = 0; s < nslots; ++s) {
         if (s == active) continue;
         auto & p = parked[size_t(s)];
-        if (p.pc_conv == conv) { p.pc_live = false; p.pc_snap = 0; p.pc_sys = 0; p.pc_anchor = 0; p.pc_seq.clear(); p.pc_conv = 0; }
+        if (p.pc_conv == conv) { p.pc_live = false; p.pc_snap = 0; p.pc_sys = 0; p.pc_anchor = 0; p.pc_seq.clear(); p.pc_img.clear(); p.pc_conv = 0; }
     }
 }
 

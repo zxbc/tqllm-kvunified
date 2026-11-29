@@ -230,7 +230,7 @@ public:
         return e_->spec_finish(stats);
     }
     const std::vector<uint32_t> & spec_tokens(int s) const override { return e_->spec_tokens(s); }
-    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p) const override { return e_->prefix_reuse(s, p); }
+    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & im) const override { return e_->prefix_reuse(s, p, im); }
     int drafter_features(const std::vector<uint32_t> & t, std::vector<uint16_t> & f) override {
         call(lockstep::Writer(lockstep::Op::drafter_features).vec(t.data(), t.size()));
         return e_->drafter_features(t, f);

@@ -79,8 +79,8 @@ void Model::spec_step(const std::vector<int> & slots, std::vector<char> & done) 
 }
 std::vector<uint32_t> Model::spec_finish(uint64_t * stats) { return impl_->e->spec_finish(stats); }
 const std::vector<uint32_t> & Model::spec_tokens(int slot) const { return impl_->e->spec_tokens(slot); }
-uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const { return impl_->e->prefix_reuse(slot, prompt); }
-bool Model::share_kept(int slot, const std::vector<uint32_t> & prompt) { select_slot(slot); return impl_->e->share_kept(prompt); }
+uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const { return impl_->e->prefix_reuse(slot, prompt, images); }
+bool Model::share_kept(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) { select_slot(slot); return impl_->e->share_kept(prompt, images); }
 std::unique_ptr<StateBlob> Model::export_state(int slot) { return impl_->e->export_state(slot); }
 std::string Model::import_state(int slot, const StateBlob & blob) { return impl_->e->import_state(slot, blob); }
 std::unique_ptr<StateBlob> Model::export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) { return impl_->e->export_state_for(prompt, entity); }
@@ -89,7 +89,7 @@ void Model::release_state(uint64_t conv) { impl_->e->release_state(conv); }
 void Model::fork_state(int parent_slot, int branch_slot, uint32_t pos) {
     impl_->e->fork_state(parent_slot, branch_slot, pos);
 }
-uint32_t Model::fork_pos(int slot, const std::vector<uint32_t> & prompt) const { return impl_->e->fork_pos(slot, prompt); }
+uint32_t Model::fork_pos(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const { return impl_->e->fork_pos(slot, prompt, images); }
 uint32_t Model::prefill_reused(int slot) const { return impl_->e->prefill_reused(slot); }
 void Model::evict_slot(int slot) { impl_->e->evict_slot(slot); }
 bool Model::prefill_ahead(int slot, const std::vector<uint32_t> & prefix) { return impl_->e->prefill_ahead(slot, prefix); }

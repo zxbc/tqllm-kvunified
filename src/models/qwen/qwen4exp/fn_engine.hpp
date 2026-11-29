@@ -225,8 +225,9 @@ public:
     }
     int slots() const override { return int(slots_.size()); }
     void set_first_token_hook(std::function<void()> hook) override { first_token_hook_ = std::move(hook); }
-    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override {
+    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const override {
         if (!caching() || s < 0 || s >= int(slots_.size())) return 0;
+        if (!images.empty()) return 0;  // Flash-Next has no vision path: never claim a kept prefix for an image prompt
         return uint32_t(std::max(reuse(slots_[size_t(s)], prompt), park_best(prompt, nullptr)));  // a parked state resumes in any slot
     }
     void select_slot(int s) override { require(s >= 0 && s < int(slots_.size()), "Flash-Next slot out of range"); cur_ = s; }

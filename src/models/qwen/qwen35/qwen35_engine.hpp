@@ -14,6 +14,7 @@
 #include "nlohmann/json.hpp"
 #include "qwen2_kernels.cuh"
 #include "gguf.hpp"
+#include "image_key.hpp"
 #include "prefill_chunk.hpp"
 #include "gemm_buffer.hpp"
 #include "gemm_pad.hpp"
@@ -222,15 +223,49 @@ public:
         cmp_pos = 0, ring_used = 0;
         cmp_upload();
     }
-    void pc_drop() { pc_live = false, pc_snap = 0, pc_sys = 0, pc_anchor = 0; }
+    void pc_drop() { pc_live = false, pc_snap = 0, pc_sys = 0, pc_anchor = 0, pc_img.clear(); }
     enum PcBuf { pc_last = 0, pc_system = 1, pc_turn = 2 };  // pc_host, pc_sys_host, pc_anchor_host
     void pc_copy(bool save, int which = pc_last);
     // the active slot's recurrent state (conv_slot(l, cur) + rec_buf(l) of every own layer) in one host buffer,
     // [layer][conv | rec]: save copies device -> buffer, restore the other way. pc_copy names the slot's own kept-state
     // buffers; fork_state feeds a parent's kept buffer into the branch slot
     void pc_copy_dir(const HostBuf & buf, bool save);
+    // the request's images as cache keys (the embeddings are not part of a key)
+    static std::vector<ImageKey> image_keys(const std::vector<PromptImage> & imgs) {
+        std::vector<ImageKey> v;
+        v.reserve(imgs.size());
+        for (const auto & im : imgs) v.push_back({im.at, im.nx, im.ny, im.hash});
+        return v;
+    }
+    // the longest kept boundary of a conversation that the prompt and its images share (0: none); which: 1 live,
+    // 2 last message, 3 turn anchor, 4 system end. A boundary is usable only when every image inside it is the one
+    // the kept state was built from (a cache keyed on tokens cannot tell two images of the same grid apart).
+    static uint32_t pc_best(const std::vector<uint32_t> & seq, bool live, uint32_t snap, uint32_t sys, uint32_t anchor,
+                            const std::vector<ImageKey> & keys, const std::vector<uint32_t> & prompt,
+                            const std::vector<ImageKey> & imgs, int * which = nullptr, bool verbose = true) {
+        const uint32_t P = uint32_t(prompt.size());
+        auto shared = [&](uint32_t n) {
+            return n > 0 && n < P && n <= seq.size() && std::equal(seq.begin(), seq.begin() + n, prompt.begin());
+        };
+        const bool dbg = verbose && tqllm::debug_on("pcimg");
+        auto usable = [&](uint32_t n, const char * what) {
+            if (!shared(n)) return false;
+            if (images_share(keys, imgs, n)) return true;
+            if (dbg) std::fprintf(stderr, "tqllm: prompt cache: %s boundary %u refused: %s\n", what, n,
+                                  image_mismatch(keys, imgs, n).c_str());
+            return false;
+        };
+        uint32_t best = 0;
+        int w = 0;
+        if (live && usable(uint32_t(seq.size()), "live")) best = uint32_t(seq.size()), w = 1;
+        if (snap > best && usable(snap, "last-message")) best = snap, w = 2;
+        if (anchor > best && usable(anchor, "turn-anchor")) best = anchor, w = 3;
+        if (sys > best && usable(sys, "system-end")) best = sys, w = 4;
+        if (which) *which = w;
+        return best;
+    }
     // cache positions of prompt that can be kept (the recurrent state is set to match); the rest is prefilled
-    uint32_t pc_match(const std::vector<uint32_t> & prompt);
+    uint32_t pc_match(const std::vector<uint32_t> & prompt, const std::vector<ImageKey> & imgs);
     // prompt tokens slot s would keep (no state change): the scheduler sends an agent's next turn to its slot
     static uint32_t pc_shared(const std::vector<uint32_t> & seq, bool live, uint32_t snap, const std::vector<uint32_t> & prompt) {
         const auto P = uint32_t(prompt.size());
@@ -250,17 +285,21 @@ public:
     void spec_abort(int s) override {
         if (s < 0 || s >= nslots) return;
         if (s == active) { pc_drop(); pc_seq.clear(); }
-        else { auto & p = parked[size_t(s)]; p.pc_live = false; p.pc_snap = 0; p.pc_sys = 0; p.pc_anchor = 0; p.pc_seq.clear(); }
+        else { auto & p = parked[size_t(s)]; p.pc_live = false; p.pc_snap = 0; p.pc_sys = 0; p.pc_anchor = 0; p.pc_seq.clear(); p.pc_img.clear(); }
     }
-    bool share_kept(const std::vector<uint32_t> & prompt) override;
+    bool share_kept(const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) override;
     int lora_count() const override { return lora_n; }
     void set_lora(const std::vector<float> & scales) override;
-    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override {
+    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const override {
         if (!pc_on || s < 0 || s >= nslots) return 0;
+        const std::vector<ImageKey> imgs = image_keys(images);
+        const bool live = s == active;
         const auto & q = parked[size_t(s)];
-        const uint32_t own = s == active ? pc_shared(pc_seq, pc_live && !opt.exact, pc_snap, pc_sys, pc_anchor, prompt)
-                                         : pc_shared(q.pc_seq, q.pc_live && !opt.exact, q.pc_snap, q.pc_sys, q.pc_anchor, prompt);
-        return std::max(own, park_best(prompt, nullptr));  // a parked state resumes in any slot
+        // the same boundary rule as the prefill's own (pc_match), quiet: admission asks about every free slot
+        const uint32_t own = pc_best(live ? pc_seq : q.pc_seq, live ? pc_live && !opt.exact : q.pc_live && !opt.exact,
+                                     live ? pc_snap : q.pc_snap, live ? pc_sys : q.pc_sys, live ? pc_anchor : q.pc_anchor,
+                                     live ? pc_img : q.pc_img, prompt, imgs, nullptr, false);
+        return std::max(own, park_best(prompt, imgs, nullptr));  // a parked state resumes in any slot
     }
     size_t kv_pool_layers() const { return size_t(std::count(cfg.full.begin(), cfg.full.end(), true)); }
 
@@ -347,6 +386,8 @@ private:
     bool pc_on = false, pc_live = false;
     uint32_t pc_snap = 0;
     std::vector<uint32_t> pc_seq;
+    // the images inside pc_seq: a kept prefix is reused only when the request's images match (src/core/image_key.hpp)
+    std::vector<ImageKey> pc_img;
     std::unique_ptr<HostBuf> pc_host;
     // a second kept state at the end of a long system message (prefill_chunk.hpp kept_state_sys): requests that share the
     // system prompt but not the user message resume there (GB10 27B, 8 x 32K system prompt: each read it again)
@@ -396,8 +437,8 @@ private:
     char * kv_kept_rows(char * h, uint32_t snap, bool to_host);
     void park_init(int slots);
     void park_out();
-    void park_swap(const std::vector<uint32_t> & prompt);
-    uint32_t park_best(const std::vector<uint32_t> & prompt, uint64_t * conv) const;
+    void park_swap(const std::vector<uint32_t> & prompt, const std::vector<ImageKey> & imgs);
+    uint32_t park_best(const std::vector<uint32_t> & prompt, const std::vector<ImageKey> & imgs, uint64_t * conv) const;
     std::vector<Buf> q_ring, cmp_k, cmp_v, cmp_b;
     std::vector<tqllm_cuda::KvCompactSeg> cmp_seg;
     Buf d_cmp_i, d_stage_off, cmp_scratch, cmp_split;  // d_cmp_i: [start position, stand-in rows]; d_stage_off: [K, V] bytes
@@ -734,6 +775,7 @@ private:
         bool pc_live = false;
         uint32_t pc_snap = 0;
         std::vector<uint32_t> pc_seq;
+        std::vector<ImageKey> pc_img;
         std::unique_ptr<HostBuf> pc_host;
         uint32_t pc_sys = 0;
         std::unique_ptr<HostBuf> pc_sys_host;
@@ -815,7 +857,7 @@ private:
     Buf v_rpos, mm_tab, mm_img;
     bool mm_chunk = false;
     size_t mm_img_rows = 0;
-    struct PendingImage { uint32_t at; int nx, ny; size_t row0; };
+    struct PendingImage { uint32_t at; int nx, ny; size_t row0; uint64_t hash; };
     std::vector<PendingImage> mm_pending;
     // v_pos rows [0, nseg) were just staged in h_pos: stage the RoPE copy (delta per segment) next to it
     void upload_rpos(int nseg, const std::function<int(int)> & delta);
@@ -1780,7 +1822,7 @@ public:
     void fork_state(int parent_slot, int branch_slot, uint32_t pos) override;
     // the longest kept position of the slot's conversation that is a prefix of the prompt (0: none, or not forkable);
     // prompt tokens the slot's last prefill reused from its kept state
-    uint32_t fork_pos(int slot, const std::vector<uint32_t> & prompt) const override;
+    uint32_t fork_pos(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const override;
     uint32_t prefill_reused(int slot) const override;
     // evict the idle slot's conversation from the KV pool (kept state to the park, pages back to the pool)
     void evict_slot(int slot) override;

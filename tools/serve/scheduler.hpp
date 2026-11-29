@@ -299,7 +299,8 @@ private:
                     for (size_t s = 0; s < active_.size(); ++s) {
                         if (active_[s]) continue;
                         ++free_slots;
-                        const uint32_t r = queue_.front()->images.spans.empty() ? model_.prefix_reuse(int(s), queue_.front()->prompt) : 0;
+                        // the request's image keys travel with the prompt: a kept prefix built from another image is not reused
+                        const uint32_t r = model_.prefix_reuse(int(s), queue_.front()->prompt, queue_.front()->images.spans);
                         if (best < 0 || r > reuse || (r == reuse && used_[s] < used_[size_t(best)])) { best = int(s); reuse = r; }
                     }
                     if (best < 0) break;
@@ -308,8 +309,8 @@ private:
                     // fork it into another free slot instead of overwriting the parent's state (the parent's pages stay in
                     // the pool, so its next turn resumes without re-prefilling; the parent's own next turn takes the slot in
                     // place, fork_pos returns 0 for it). The branch takes the least recently used other free slot.
-                    if (free_slots >= 2 && queue_.front()->images.spans.empty()) {
-                        const uint32_t fp = model_.fork_pos(best, queue_.front()->prompt);
+                    if (free_slots >= 2) {
+                        const uint32_t fp = model_.fork_pos(best, queue_.front()->prompt, queue_.front()->images.spans);
                         if (fp >= kShareGain) {
                             int branch = -1;
                             for (size_t s = 0; s < active_.size(); ++s)
@@ -363,10 +364,10 @@ private:
                             std::fprintf(stderr, "tqserve: fork into slot %d refused (%s): prefilling from scratch\n", int(s), e.what());
                         }
                     }
-                    if (job->fork_from < 0 && job->images.spans.empty() && job->prompt.size() > kShareGain) {  // admission.hpp share_source
-                        const int from = share_source(int(active_.size()), int(s), model_.prefix_reuse(int(s), job->prompt),
-                                                      [&](int o) { return model_.prefix_reuse(o, job->prompt); });
-                        if (from >= 0 && model_.share_kept(from, job->prompt) && tqllm::debug_on("park"))
+                    if (job->fork_from < 0 && job->prompt.size() > kShareGain) {  // admission.hpp share_source
+                        const int from = share_source(int(active_.size()), int(s), model_.prefix_reuse(int(s), job->prompt, job->images.spans),
+                                                      [&](int o) { return model_.prefix_reuse(o, job->prompt, job->images.spans); });
+                        if (from >= 0 && model_.share_kept(from, job->prompt, job->images.spans) && tqllm::debug_on("park"))
                             std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, int(s));
                     }
                     model_.select_slot(int(s));

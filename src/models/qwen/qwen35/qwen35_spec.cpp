@@ -201,6 +201,9 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
     // image prompt: per-token table (source row, t, h, w); an image takes nx * ny cache cells but advances the RoPE
     // position by max(nx, ny) (Qwen3-VL / llama.cpp mtmd)
     const auto images = std::exchange(mm_pending, {});
+    std::vector<ImageKey> imgs;  // the prompt cache's image keys: same position, grid and content as the kept ones
+    imgs.reserve(images.size());
+    for (const auto & im : images) imgs.push_back({im.at, im.nx, im.ny, im.hash});
     HostBuf staged_mm(images.empty() ? 0 : size_t(P) * 4 * sizeof(int));
     int rdelta = 0;
     if (!images.empty()) {
@@ -239,10 +242,10 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
     // write touches are made private first (a page the write starts in keeps its first rows). The pool is exactly the
     // slots' pages and the fork gave the branch none of its own, so a page is always free; an idle victim's
     // conversation moves to the park if ever it is not.
-    if (pc_on && images.empty() && kv_seq && kv_seq->page() < context_ && kv_seq->shared_upto() > 0) {
-        const uint32_t own = pc_shared(pc_seq, pc_live && !opt.exact, pc_snap, pc_sys, pc_anchor, prompt);
+    if (pc_on && kv_seq && kv_seq->page() < context_ && kv_seq->shared_upto() > 0) {
+        const uint32_t own = pc_best(pc_seq, pc_live && !opt.exact, pc_snap, pc_sys, pc_anchor, pc_img, prompt, imgs);
         uint64_t conv = 0;
-        const uint32_t in_park = park_best(prompt, &conv);
+        const uint32_t in_park = park_best(prompt, imgs, &conv);
         const uint32_t write0 = (conv && in_park > own) ? 0 : own;  // a park restore rewrites the cache from 0
         if (write0 < uint32_t(kv_seq->shared_upto())) {
             const auto detach = [&] { return kv_seq->detach_shared(int64_t(write0)); };
@@ -261,15 +264,18 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
             if (kv_seq->shared_upto() == 0) kv_seq->protect(false);  // nothing shared left: the slot can be evicted again
         }
     }
-    // prompt reuse: positions [0, P0) are already cached; a boundary at snap keeps the state for the next request
-    if (pc_on && images.empty()) park_swap(prompt);
-    const uint32_t P0 = pc_on && images.empty() ? pc_match(prompt) : 0;
+    // prompt reuse: positions [0, P0) are already cached; a boundary at snap keeps the state for the next request.
+    // Image prompts reuse too: pc_best accepts a boundary only when the images inside it are the ones it was built
+    // from (same position, grid and content hash), so an identical history re-sent resumes, another image does not.
+    if (pc_on) park_swap(prompt, imgs);
+    const uint32_t P0 = pc_on ? pc_match(prompt, imgs) : 0;
     if (pc_on && !P0) pc_conv = ++conv_clock;  // a new conversation in this slot
     if (P0 < pc_snap) pc_snap = 0;
     if (P0 < pc_anchor) pc_anchor = 0;
     if (pc_sys && pc_shared(pc_seq, false, pc_sys, prompt) != pc_sys) pc_sys = 0;  // kept only while the prompt shares it
     pc_live = false;
     if (pc_on) pc_seq.assign(prompt.begin(), prompt.end());
+    if (pc_on) pc_img = imgs;  // the images this prompt (and so the cache) now holds
     if (P0) std::fprintf(stderr, "tqllm: prompt cache: %u of %u prompt tokens reused\n", P0, P);
     if (kv_cmp && opt.kv_compact_turn && cmp_pos) cmp_reset();  // --kv-compact-at turn: the new tokens see exact KV
     // Queue prefill chunks on one stream and read back only the final next token.

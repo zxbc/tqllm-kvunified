@@ -108,11 +108,12 @@ struct Engine {
     // slot's ids so far (streaming), by reference: valid until the slot's next step / begin
     virtual const std::vector<uint32_t> & spec_tokens(int) const { static const std::vector<uint32_t> none; return none; }
     // prompt tokens slot s would reuse from its previous request (0: none); the scheduler routes a request to the free
-    // slot with the longest reuse
-    virtual uint32_t prefix_reuse(int, const std::vector<uint32_t> &) const { return 0; }
+    // slot with the longest reuse. `images`: the request's image keys, so a kept prefix built from another image (or
+    // from none) is not reused (src/core/image_key.hpp).
+    virtual uint32_t prefix_reuse(int, const std::vector<uint32_t> &, const std::vector<PromptImage> &) const { return 0; }
     // The active slot (after select_slot) lends a copy of its kept prompt state that covers most of `prompt` to the park,
     // where every slot can resume from it and it stays for the next (tqserve share_source). false: nothing kept, or no park.
-    virtual bool share_kept(const std::vector<uint32_t> & prompt) { (void) prompt; return false; }
+    virtual bool share_kept(const std::vector<uint32_t> & prompt, const std::vector<PromptImage> &) { (void) prompt; return false; }
     // While idle: `prefix` is what the slot's next prompt is expected to begin with (its last prompt plus the reply as the
     // client returns it). An engine that kept the last prompt's state may prefill the rest of the prefix now, so a next
     // prompt that does begin with it starts sooner; any other next prompt is served as if this was never called.
@@ -146,7 +147,7 @@ struct Engine {
     // The longest kept position of the conversation of slot `slot` that is a prefix of `prompt` (0: none, or not
     // forkable): the scheduler forks a new request into a free slot from an idle slot at that position (a fork takes
     // the slot's pages, so a running one cannot be a parent)
-    virtual uint32_t fork_pos(int slot, const std::vector<uint32_t> & prompt) const { (void) slot, (void) prompt; return 0; }
+    virtual uint32_t fork_pos(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> &) const { (void) slot, (void) prompt; return 0; }
     // prompt tokens the slot's last prefill reused from its kept state (0: none yet, or unsupported)
     virtual uint32_t prefill_reused(int slot) const { (void) slot; return 0; }
     // Evict the conversation of the idle slot `slot` from the KV pool: its kept state goes to the engine's park (a later

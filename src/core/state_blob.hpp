@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "image_key.hpp"
+
 namespace tqllm {
 
 // one piece of a state, written and read only by the engine's serialiser
@@ -25,6 +27,7 @@ struct StateMeta {
     uint32_t turn = 0;               // the conversation turn this state ends
     uint32_t positions = 0;          // tokens covered: K/V rows [0, positions), recurrent state at positions
     std::vector<uint32_t> tokens;    // the tokens a next prompt must start with (the engine says how many: Flash-Next adds the one at positions)
+    std::vector<ImageKey> images;    // the images inside [0, positions): a next prompt must have the same ones (image prompts)
     std::string layout;              // serialiser layout id (model file hash, engine, rank / split, formats); import refuses another
     std::string entity;              // entitlement / legal entity tag: handed out only to a caller with the same tag
 };

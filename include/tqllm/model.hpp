@@ -65,6 +65,7 @@ public:
         uint32_t at;
         int nx, ny;
         const float * emb;
+        uint64_t hash = 0;  // fingerprint of the encoded image (src/core/image_key.hpp): the prompt cache's image key
     };
     void set_prompt_images(const std::vector<PromptImage> & images);
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft);
@@ -75,8 +76,11 @@ public:
     std::vector<uint32_t> spec_finish(uint64_t * stats = nullptr);
     // ids generated so far by a begun slot (streaming); a reference into the engine, valid until its next step / begin
     const std::vector<uint32_t> & spec_tokens(int slot = 0) const;
-    uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const;  // prompt tokens the slot would reuse
-    bool share_kept(int slot, const std::vector<uint32_t> & prompt);  // slot's kept prompt state lent to the park (Engine::share_kept)
+    // prompt tokens the slot would reuse; `images`: the request's image keys, so a kept prefix built from another
+    // image (or from none) is not reused (src/core/image_key.hpp)
+    uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images = {}) const;
+    bool share_kept(int slot, const std::vector<uint32_t> & prompt,
+                    const std::vector<PromptImage> & images = {});  // slot's kept prompt state lent to the park (Engine::share_kept)
     // the slot's kept conversation state as a blob (nullptr: none / unsupported); import into an idle slot ("" or why not)
     std::unique_ptr<StateBlob> export_state(int slot);
     std::string import_state(int slot, const StateBlob & blob);
@@ -90,7 +94,7 @@ public:
     void fork_state(int parent_slot, int branch_slot, uint32_t pos);
     // The longest kept position of slot `slot`'s conversation that is a prefix of `prompt` (0: none, or not forkable):
     // a new request can fork into a free slot from `slot` at that position (Engine::fork_pos)
-    uint32_t fork_pos(int slot, const std::vector<uint32_t> & prompt) const;
+    uint32_t fork_pos(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images = {}) const;
     // Prompt tokens the slot's last prefill reused from its kept state (0: none yet, or unsupported)
     uint32_t prefill_reused(int slot) const;
     // Evict the idle slot's conversation from the KV pool: its kept state goes to the engine's park and a later request

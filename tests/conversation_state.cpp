@@ -125,6 +125,7 @@ int main() {
     }
     {   // one blob as a file, and the layout check names the first differing field
         StateBlob b = blob(42, 64, "ent", 9); b.meta.turn = 3;
+        b.meta.images = {{3, 4, 6, 0x0123456789abcdefull}, {8, 2, 2, 7}};  // prompt-cache image keys travel with the state
         std::memset(b.parts[0].data.get(), 0x5a, 64);
         StatePart e; e.kind = StatePart::Kind::Engine; e.layer = -1; e.bytes = 0; e.data = std::shared_ptr<void>(new char[1], [](void * q) { delete[] static_cast<char *>(q); });
         b.parts.push_back(e);
@@ -132,6 +133,8 @@ int main() {
         write_state_blob(path, b);
         const StateBlob r = read_state_blob(path);
         check(r.meta.conv == 42 && r.meta.turn == 3 && r.meta.positions == 9 && r.meta.tokens == b.meta.tokens && r.meta.layout == "test" &&
+              r.meta.images.size() == 2 && r.meta.images[0].at == 3 && r.meta.images[0].nx == 4 && r.meta.images[0].ny == 6 &&
+              r.meta.images[0].hash == 0x0123456789abcdefull && r.meta.images[1].hash == 7 &&
               r.meta.entity == "ent" && r.parts.size() == 2 && r.parts[0].bytes == 64 && r.parts[0].layer == 0 && r.parts[1].bytes == 0 &&
               std::memcmp(r.parts[0].data.get(), b.parts[0].data.get(), 64) == 0, "a state file reads back the same blob");
         { std::ofstream t(path, std::ios::binary | std::ios::trunc); t << "TQSTATE1"; }
@@ -143,7 +146,8 @@ int main() {
         size_t at = 0;
         auto src = [&](void * q, size_t n) { if (at + n > wire.size()) return false; std::memcpy(q, wire.data() + at, n); at += n; return true; };
         const StateBlob w = decode_state_blob(src, wire.size(), "wire");
-        check(w.meta.conv == 42 && w.parts.size() == 2 && std::memcmp(w.parts[0].data.get(), b.parts[0].data.get(), 64) == 0, "a streamed blob decodes back");
+        check(w.meta.conv == 42 && w.parts.size() == 2 && std::memcmp(w.parts[0].data.get(), b.parts[0].data.get(), 64) == 0 &&
+              w.meta.images == b.meta.images, "a streamed blob decodes back");
         at = 0;
         try { decode_state_blob(src, 100, "wire"); check(false, "over the ceiling throws"); } catch (const std::runtime_error & e) { check(std::string(e.what()).find("ceiling") != std::string::npos, "the ceiling is named"); }
         at = 0; wire.resize(wire.size() - 10);

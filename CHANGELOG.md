@@ -25,8 +25,19 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - `--graph-cache 0`: run every step eagerly, never capture or replay a CUDA graph. Slower (decode is launch-bound),
   but it isolates graph replay from the rest of the engine — the quickest way to tell whether a wrong answer or a
   hang comes from a captured graph.
+- `timings.prompt_reused` in the chat / completion response: the prompt tokens a request resumed from a kept state
+  (`timings.prompt_n` is the whole prompt), so a warm turn's reuse is visible without the server log. `TQLLM_DEBUG=pcimg`
+  prints each resume decision, and for every refused boundary the image that differs.
 
 ### Fixed
+- The prompt cache now resumes image prompts. An image is `nx * ny` copies of the image-pad token, so a cache keyed on
+  token ids could not tell two images of the same grid apart and the server refused reuse for any request carrying one:
+  a chat that had an image anywhere in its history re-prefilled the whole prompt on every turn (20-60K tokens, 25-44 s
+  at 27B). A kept prefix now records the images inside it — placeholder position, grid and a fingerprint of the encoded
+  bytes — and is resumed only when the request's images are the same ones; another image of the same grid re-prefills
+  rather than reading K/V built from the other picture. The park, the KV-share fork and a lent state follow the same
+  rule, and a state blob (now version 2) carries the keys, so a blob written by an older build is refused once and the
+  prompt re-prefilled. Re-encoding an image (other bytes, same pixels) also costs a re-prefill.
 - Branch sharing at one slot (`--np 1`): the park is now built for a single slot, and a request that displaces the
   slot's conversation parks it **whole** — rows and recurrent state at the live end — instead of only at the last
   kept message boundary. A subagent with its own system prompt no longer makes the main chat re-read its entire body

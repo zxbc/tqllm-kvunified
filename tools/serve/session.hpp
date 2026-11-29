@@ -7,6 +7,7 @@
 #include <src/vision/vision.hpp>
 #endif
 #include <src/core/debug.hpp>
+#include <src/core/image_key.hpp>
 #include "json_out.hpp"
 
 #if TQLLM_WITH_CUDA
@@ -778,7 +779,7 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
     for (size_t i = 0; i < prompt.size(); ++i)
         if (prompt[i] == v->pad_id) pads.push_back(i);
     if (pads.size() != req.images.size()) return "image placeholders in the text do not match the images";
-    struct Enc { int nx, ny; float * d; };
+    struct Enc { int nx, ny; float * d; uint64_t hash; };
     std::vector<Enc> enc;
     auto owned = std::make_shared<std::vector<float *>>();
     images.mem = std::shared_ptr<void>(owned.get(), [owned](void *) {
@@ -794,6 +795,7 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
             int w = 0, h = 0, nx = 0, ny = 0;
             if (!base64_decode(url, comma + 1, bytes) || !tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h))
                 return "cannot decode image";
+            const uint64_t hash = tqllm::image_hash(bytes.data(), bytes.size(), w, h);  // prompt-cache image key
             const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny);
             const size_t n = size_t(nx) * size_t(ny) * size_t(v->enc->embd());
             float * d = nullptr;
@@ -801,7 +803,7 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
             owned->push_back(d);
             cudaMemcpyAsync(d, e, n * sizeof(float), cudaMemcpyDeviceToDevice, v->stream);
             if (cudaStreamSynchronize(v->stream) != cudaSuccess) return "vision encoder failed";
-            enc.push_back({nx, ny, d});
+            enc.push_back({nx, ny, d, hash});
         }
     }
     std::vector<uint32_t> out;
@@ -810,7 +812,7 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
     for (size_t i = 0; i < prompt.size(); ++i) {
         if (k < pads.size() && i == pads[k]) {
             const auto & e = enc[k++];
-            images.spans.push_back({uint32_t(out.size()), e.nx, e.ny, e.d});
+            images.spans.push_back({uint32_t(out.size()), e.nx, e.ny, e.d, e.hash});
             out.insert(out.end(), size_t(e.nx) * size_t(e.ny), v->pad_id);
         } else {
             out.push_back(prompt[i]);
@@ -1176,10 +1178,13 @@ inline void usage_timings(std::string & out, const DecodeResult & result) {
     out += ",\"usage\":{\"prompt_tokens\":" + std::to_string(result.prompt_tokens);
     out += ",\"completion_tokens\":" + std::to_string(result.completion_tokens);
     out += ",\"total_tokens\":" + std::to_string(result.prompt_tokens + result.completion_tokens) + "}";
-    // llama.cpp-style engine timings; the first token comes from prefill, so decode rate = (n - 1) / decode time
+    // llama.cpp-style engine timings; the first token comes from prefill, so decode rate = (n - 1) / decode time.
+    // prompt_reused: prompt tokens admission resumed from a kept state (the prompt cache, or a fork): the client can
+    // price a warm turn against a cold one; the engine may keep less than the estimate (it re-checks at prefill)
     const uint32_t n = result.completion_tokens;
     auto num = [](double v) { char b[32]; std::snprintf(b, sizeof b, "%.3f", v); return std::string(b); };
-    out += ",\"timings\":{\"prompt_n\":" + std::to_string(result.prompt_tokens) + ",\"prompt_ms\":" + num(result.prefill_ms);
+    out += ",\"timings\":{\"prompt_n\":" + std::to_string(result.prompt_tokens) + ",\"prompt_reused\":" + std::to_string(result.reused) +
+           ",\"prompt_ms\":" + num(result.prefill_ms);
     out += ",\"prompt_per_second\":" + num(result.prefill_ms > 0 ? result.prompt_tokens * 1000.0 / result.prefill_ms : 0);
     out += ",\"predicted_n\":" + std::to_string(n) + ",\"predicted_ms\":" + num(result.decode_ms);
     out += ",\"predicted_per_second\":" + num(result.decode_ms > 0 && n > 1 ? (n - 1) * 1000.0 / result.decode_ms : 0);
