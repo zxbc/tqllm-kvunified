@@ -35,6 +35,12 @@ state, the turn anchor and the system-message end — and returns the longest on
 the same tie-break as before (live, then last message, then anchor, then system). Only those boundaries are candidates:
 the cache never clamps to an arbitrary image position, so a resumed prefill chunks exactly as a cold one does.
 
+`dflash_begin` records the keys *after* the prefill (`pc_img = imgs`), not before it: a cold prefill's first chunk
+starts at position 0, and `verify_async` drops the cache's bookkeeping there (`if (pos == 0) reset_state(), pc_drop();`,
+a new sequence starts from zero). Recording them before the loop lost them on every cold prefill — the boundaries
+survive only because `pc_snap` / `pc_sys` / `pc_anchor` are copied at their chunk boundary later in the loop, so the
+symptom was a slot that knew its prompt length and images of nothing: `1 image(s) in the request, 0 kept`.
+
 The same rule guards the other ways a state can serve a prompt:
 
 | path | what changed |
@@ -62,9 +68,10 @@ re-prefill and never a wrong answer; the same goes for any client that does not 
 - `TQLLM_DEBUG=pcimg` — per request: how many images it carries, how many the kept prefix holds, the boundary it
   resumes at (and which one), and for every refused boundary the first image that differs
   (`last-message boundary 20117 refused: image at 31: kept 3f2a… 28x28, request 91c0… 28x28`).
-- `timings.prompt_reused` in the chat / completion response: the prompt tokens admission resumed from a kept state
-  (`timings.prompt_n` is the full prompt). The gap between the two prices a warm turn against a cold one without
-  reading the server log.
+- `timings.prompt_reused` in the chat / completion response: the prompt tokens the prefill resumed from a kept state
+  (`timings.prompt_n` is the full prompt). It comes from the prefill's own resume position (`Model::prefill_reused`), so
+  it is reported for `--np 1` as well as for the slot scheduler. The gap between the two prices a warm turn against a
+  cold one without reading the server log.
 
 ## Tests
 

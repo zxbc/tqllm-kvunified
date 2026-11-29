@@ -275,7 +275,6 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
     if (pc_sys && pc_shared(pc_seq, false, pc_sys, prompt) != pc_sys) pc_sys = 0;  // kept only while the prompt shares it
     pc_live = false;
     if (pc_on) pc_seq.assign(prompt.begin(), prompt.end());
-    if (pc_on) pc_img = imgs;  // the images this prompt (and so the cache) now holds
     if (P0) std::fprintf(stderr, "tqllm: prompt cache: %u of %u prompt tokens reused\n", P0, P);
     if (kv_cmp && opt.kv_compact_turn && cmp_pos) cmp_reset();  // --kv-compact-at turn: the new tokens see exact KV
     // Queue prefill chunks on one stream and read back only the final next token.
@@ -420,6 +419,11 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
         }
         last_prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     }
+    // The images this prompt (and so the kept cache) now holds. Recorded after the prefill, not before it: a cold
+    // prefill's first chunk starts at position 0, where verify_async drops the cache's bookkeeping (a new sequence
+    // starts from zero), which took the keys with it and left every image prompt unable to resume. The boundaries
+    // (pc_snap / pc_sys / pc_anchor) survive because they are copied at their chunk boundary, later in the loop.
+    if (pc_on) pc_img = imgs;
     gen = Gen{};
     gen.out.assign(1, next);
     if (opt.lookup) gen.hist.assign(prompt.begin(), prompt.end());
