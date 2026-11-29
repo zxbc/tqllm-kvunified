@@ -67,7 +67,9 @@ the replay when a conversation is actually parked.
   `pc_sys`), which are saved during the prefill, where every commit is whole. Only the live-end park reads the
   device recurrence at a request end.
 - The KV rows themselves are current; the fix touches only the recurrent part.
-- `defer` is off on cc < 10 (RTX 30/40), so a 3090 host would not show this. The production GB10 does.
+- `defer` is off on cc < 10 (RTX 30/40), so a 3090 host commits inline and cannot show this; the cc>=10 host that
+  produced the repro is the one to rebuild on.
+- No ctest: the deferred path needs a cc>=10 GPU and the park needs a live server. The repro above is the check.
 
 ## Verify
 
