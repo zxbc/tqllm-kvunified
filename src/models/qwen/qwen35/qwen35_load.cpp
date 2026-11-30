@@ -649,7 +649,7 @@ void Qwen35Engine::kv_hash(const char * spec, uint32_t prompt, uint32_t reused) 
     const size_t krow = kv_row_bytes(true), vrow = kv_row_bytes(false);
     if (rows < 1) rows = 1;
     if (rows > int64_t(context_)) rows = int64_t(context_);
-    const long long n = rows < long long(prompt) ? rows : long long(prompt);  // only the rows this prefill covers
+    const long long n = rows < static_cast<long long>(prompt) ? rows : static_cast<long long>(prompt);  // only the rows this prefill covers
     std::fprintf(f, "== prefill prompt=%u reused=%u\n", prompt, reused);
     std::vector<char> pagebuf(size_t(pr) * size_t(krow > vrow ? krow : vrow));
     const auto fnv = [](const unsigned char * b, size_t len, uint64_t & h) {
