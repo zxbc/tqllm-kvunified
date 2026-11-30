@@ -661,7 +661,8 @@ void Qwen35Engine::kv_hash(const char * spec, uint32_t prompt, uint32_t reused) 
             for (int64_t p = 0; p * pr < rows; ++p) {
                 const size_t n0 = size_t(p) * size_t(pr);
                 const size_t n1 = size_t(rows) < n0 + size_t(pr) ? size_t(rows) : n0 + size_t(pr);
-                ck(cudaMemcpy(pagebuf.data(), tab[p], size_t(pr) * row, cudaMemcpyDeviceToHost));
+                ck(cudaMemcpy(pagebuf.data(), reinterpret_cast<const void *>(static_cast<uintptr_t>(tab[p])), size_t(pr) * row,
+                              cudaMemcpyDeviceToHost));
                 const unsigned char * b = reinterpret_cast<const unsigned char *>(pagebuf.data());
                 for (size_t r = n0; r < n1; ++r) fnv(b + (r - n0) * row, row, rh[r]);
             }
