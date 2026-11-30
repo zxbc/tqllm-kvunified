@@ -437,3 +437,15 @@ Correlate every garbled run with: the resume boundary (`pcimg`), whether a park 
   full-attention layers' rows — the tool-call argument corruption. Fix: use the returned
   pointer in both `kept_blob_at` and `restore_kept` (two lines). Verify with the same
   park-arm run: both T2s must pass, and the save line must show `rows == dev_rows`.
+- **2026-11-30 — fix verified, hunt closed (main defect).**
+  The park arm's `--side 1 --runs 5` — the original 5/5-failing repro — now passes
+  5/5 (every T2 re-emits the 4 KiB canary byte-for-byte). Every round trip in the
+  `TQLLM_PARK_HASH` log shows the fixed signature: at save `rows == dev_rows` (the
+  capture is faithful — before the fix, run 1's blob hashed `b6b494be…` against the
+  device's `d7b39855…`; after the fix the blob's rows hash *is* `d7b39855c1f91dbe`,
+  the device's true content, on the same deterministic workload), `save part ==
+  take part`, `restored rows == save rows`, `tbl=1`. The side conversation's rows
+  hash is identical across all runs (`cd66a846457e7708`, the deterministic
+  "say ok"), as expected. Remaining open item: the `pc_seq` extension skip at
+  tool-call finishes (the "+56" telemetry artifact, answered above) — a separate
+  bookkeeping defect, to chase when this is released.
