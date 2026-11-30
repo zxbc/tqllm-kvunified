@@ -1,10 +1,11 @@
 # Bug hunt: tool-call arguments corrupted after a prefix-cache resume
 
-Status: in progress (as of `750cba4`). The prefix-cache machinery was traced end to end and most of
-it verified internally consistent (see "Ruled out"). What remains are narrow leads that need
-host-side experiments; the A/B plan is at the end. Treat this hunt as the same family as
-`docs/dev/bug-hunt-repeat-output.md` (repeat/stop after a park restore) until proven otherwise:
-both are fluent-wrong output that only appears once a conversation has been resumed.
+Status: in progress. The prefix-cache machinery was traced end to end and most of it verified
+internally consistent (see "Ruled out"). What remains are narrow leads that need host-side
+experiments; the A/B plan at the end runs through `tools/launch/hunt-serve.sh` (one server start
+per arm) and `tools/launch/hunt_test.py` (the two-turn canary test). Treat this hunt as the same
+family as `docs/dev/bug-hunt-repeat-output.md` (repeat/stop after a park restore) until proven
+otherwise: both are fluent-wrong output that only appears once a conversation has been resumed.
 
 ## Symptom
 
@@ -95,6 +96,29 @@ the park; it cannot resume stale in-slot state.
 9. **Shared-prefix side requests** (a subagent inheriting the system prompt). The resume
    boundary is always ≤ the shared prefix, where the rows are token-identical for both
    conversations, so they are valid for the incoming prompt.
+10. **The accept path.** `accept` (`qwen35_spec.cpp:446-465`) is strict in both branches:
+    greedy accepts a draft token only while `draft[j] == res[j]` (the target's own argmax at
+    that column) and the bonus token is the target's prediction; the sampling branch draws every
+    column's exact Gumbel sample keyed by the sampled token's position, so each output token is
+    an exact sample of the target at its own prefix. A garbled token therefore implies the
+    target's state (or the `res` source) was wrong at that prefix, not the accept logic.
+11. **The prefill head handoff under a resume.** A resume changes the final chunk's shape
+    (P0 > 0), and `verify_async` places the head output shape-aware: `v_tok[0]` when the chunk
+    is longer than NVER (the head pass runs on the last position only, into column 0) and
+    `v_tok[n-1]` when it is not (`engine.hpp:1132-1134`), with `next = h_tok[0]`
+    (`qwen35_spec.cpp:401`) matching the `final_top16` layout comment (`qwen35_spec.cpp:323-326`).
+12. **The fork `detach_shared` path.** The whole block in `dflash_begin`
+    (`qwen35_spec.cpp:245-266`) is guarded by `kv_seq->shared_upto() > 0`; at one slot nothing
+    ever forks (a fork needs the parent's slot plus a free second slot), so it is dead code in
+    the production geometry. Even where it does run, its `fill_kv_pages()` bumps `kv_gen`
+    internally (`qwen35_load.cpp:549`), so a captured graph cannot outlive the page-table
+    rebuild.
+13. **`kv_gen` bookkeeping.** The generation and the table it guards travel as one unit:
+    `swap_seq` swaps `kv_pages`, `kv_gen` and every state buffer together
+    (`qwen35_forward.cpp:535-562`), and every path that rebuilds or destroys the table goes
+    through a bump — `fill_kv_pages` (`qwen35_load.cpp:549`) and the eviction
+    (`qwen35_forward.cpp:2342`). A parked conversation's graphs are keyed by the generation that
+    re-attaches to the same table on restore.
 
 ## What remains, ranked
 
@@ -110,10 +134,7 @@ the park; it cannot resume stale in-slot state.
    `kv_gen` was the P1 fix (`9fe88d8`). Every *content* the graph reads — stash buffers,
    pending path, state buffers — is addressed by keyed identity, which holds today, but this is
    the one class of bug a code read cannot close. The `--graph-cache 0` arm tests it directly.
-3. **The accept/first-token handoff under a resume.** A resume changes the first verify's shape
-   (P0 > 0; the prefill's final-chunk `final_top16` logic, `qwen35_spec.cpp:323-326`). Lower
-   confidence: the target must agree with every accepted token, so the state must also be wrong.
-4. **Chunk-grid drift as an amplifier, not a cause.** A resume at a live end (off the cold
+3. **Chunk-grid drift as an amplifier, not a cause.** A resume at a live end (off the cold
    chunk grid, `qwen35_spec.cpp:289-297`) prefills the suffix with different chunk boundaries
    than a cold run; that only changes bf16 accumulation order. It cannot garble by itself, but
    it could tip a boundary case sitting on top of a small state error.
@@ -142,30 +163,80 @@ Notes, not proven bugs:
    `qwen35_load.cpp:460-462` only fires when the prompt cache is off) yet a side request
    destroys the live state with nowhere to park it. A warning here would be cheap.
 
+## Hunt scripts (host-side)
+
+Two scripts in `tools/launch/` carry the A/B plan; they were pre-checked in the sandbox
+(`bash -n`, `py_compile`, the test's `--selftest`, and an end-to-end run against a mock server
+that mimics the real response shape — both the clean path, exit 0, and a corrupted echo, exit 1
+with positioned snippets).
+
+`bash tools/launch/hunt-serve.sh <arm>` — one server start per arm. Builds the binary if
+missing or stale (same `build-server.sh` as production; `NO_BUILD=1` skips), checks the model,
+drafter and template files are present, refuses to start while the GPU holds more than 2 GiB,
+and runs the server in a container named `tqllm-hunt` (production is `tqllm`) on port 8080 with
+the full production geometry — one slot × 242144, KV tq3, paged, share on, park 8 / 16 GiB, the
+production model, drafter and template, reasoning on — changing only the arm's flags:
+
+| arm | differs from production by | isolates |
+|---|---|---|
+| `base` | nothing | the production configuration itself (the suspect) |
+| `nocache` | `--prompt-cache off --prompt-park 0` | the whole cache: if it still garbles, the bug is not the cache |
+| `exact` | `--exact on` (on top of the rest) | live-end vs boundary-only resumes (`pc_best` skips the live end) |
+| `nodraft` | no drafter (no `-md`, no draft vocab, no `--draft-max`) | target state vs the draft/verify path |
+| `eager` | `--graph-cache 0` | captured-graph staleness (lead 2 above) |
+| `flat` | `TQLLM_KV_SHARE=off`, flat KV store | paged page tables vs a flat layout |
+
+`python3 tools/launch/hunt_test.py ...` — the test. Two turns plus an optional side request:
+turn 1 makes the model save a deterministic ~4 KiB canary (confusable words, numbers and hex,
+seeded by the run number) through a `write_file` tool call; `--side 1` fires one unrelated
+request in a different conversation, which at one slot parks the test conversation whole; turn 2
+must re-emit the same canary byte for byte. The canary lives in the user message, so the
+expected text is ground truth independent of the model's turn-1 output. Exit 0 only if every
+turn of every run matched; a mismatch prints positioned `expected/got` snippets.
+
+- `--side 0` — turn 2 resumes the still-live end (no park round trip).
+- `--side 1` — turn 2 resumes after a park save/restore round trip.
+- `--runs N` — N fresh conversations (default 3).
+- `--tag NAME` — labels the summary line; use it to record which arm/config produced it.
+- Telemetry line per run: `pt`/`ct` token counts, `reused` = `timings.prompt_reused` (the
+  resume size — **check it**: a park arm must show a large `t2_reused`; a zero means the resume
+  did not happen and the run does not test the suspect path), `draft=x/y` the drafter's
+  proposes/accepts, `fin` the finish reason.
+
 ## A/B plan (host-side; note the host — 3090 cc 8.6 defer off vs GB10 cc >= 10 defer on)
 
-Base: the jellyfish-style tool-call conversation, or a synthetic two-turn tool-call prompt that
-reproduces the garbling (turn 1 establishes a file/JSON context, turn 2 edits it). Change one
-thing at a time from the production config:
+One server start per arm (`bash tools/launch/hunt-serve.sh <arm>`), then the test for both
+resume shapes once it is healthy. Run `base` first — if its `--side 1` passes clean on the
+test host, note the host and the arm in every later run.
 
-1. `--prompt-cache off` — control; the garbling must vanish.
-2. No side request between turns (the control arm of `repro6.py`) — does the garbling appear
-   with a pure live-end resume, or only with the park round trip?
-3. A side request between turns (`repro5.py` style) — does the garbling track the park?
-4. `--exact on` — boundary-only resumes, no live end; isolates the live-end save/restore.
-5. No drafter (drop `DRAFT_MODEL_FILE`) or `--draft-max 1` — separates target state from the
-   draft/verify path.
-6. `--graph-cache 0` — eager only; tests the graph-replay-staleness lead.
-7. `TQLLM_DEBUG=pcimg,steps,draft` on every arm: logs each request's resume boundary and the
-   accept decisions.
-8. `TQLLM_KV_DUMP=FILE` (after every prefill, `qwen35_spec.cpp:393`): byte-diff the prefix
-   pages [0, P0) between park arm and control. Identical bytes exonerate the rows and point at
-   the recurrent state.
-9. `TQLLM_DEBUG=tf_dump:FILE`: teacher-forced argmax per prompt position in both arms; the
-   first divergence localizes the damage (prefix, first positions after P0, or later).
+```bash
+bash tools/launch/hunt-serve.sh stop
+bash tools/launch/hunt-serve.sh base          # then, once /health answers:
+python3 tools/launch/hunt_test.py --side 0 --runs 5 --tag base-live
+python3 tools/launch/hunt_test.py --side 1 --runs 5 --tag base-park
+bash tools/launch/hunt-serve.sh stop
+```
+
+Then, one at a time (each with both `--side 0` and `--side 1`):
+
+1. `nocache` — control; the garbling must vanish. If it does not, the bug is not the cache.
+2. `exact` — boundary-only resumes; separates the live-end save/restore from the boundary one.
+3. `nodraft` — separates the target's state from the draft/verify path (the accept path is
+   strict, see "Ruled out" 10, so this should not change anything — a surprise here points at
+   `res` being computed on the wrong columns).
+4. `eager` — no captured graphs; the direct test of lead 2 (graph-replay staleness).
+5. `flat` — no paged table, no sharing; if the garbling survives, the damage is in the model
+   state itself, not in the KV machinery.
+
+On every arm where it garbles, add `TQLLM_DEBUG=pcimg,steps,draft` to the serve command (it is
+passed through to the container) and keep the server log: `pcimg` logs each request's resume
+boundary, `steps` the accept decisions. For the two arms that disagree, byte-diff the prefix
+with `TQLLM_KV_DUMP=FILE` (dumped after every prefill, `qwen35_spec.cpp:393`), and localize
+with `TQLLM_DEBUG=tf_dump:FILE` (teacher-forced argmax per position; the first divergence
+splits the damage into the prefix, the first positions after P0, or later).
 
 Correlate every garbled run with: the resume boundary (`pcimg`), whether a park put happened
-(monitor stats), the host's cc (`defer`), and the arm.
+(monitor `LocalStore` stats), the host's cc (`defer`), and the arm.
 
 ## Open questions
 
@@ -173,3 +244,21 @@ Correlate every garbled run with: the resume boundary (`pcimg`), whether a park 
 - Do the park arm and the control agree on `tf_dump` at the first position after the resume?
 - Is the repeat bug (`bug-hunt-repeat-output.md`) the same defect at another severity?
 - Does the production park ever hit the 16 GiB budget (monitor `refused` / `no_room`)?
+
+## Progress log
+
+- **2026-11-30 — hunt scripts delivered.** `tools/launch/hunt-serve.sh` (per-arm server start,
+  production geometry, container `tqllm-hunt`, port 8080) and `tools/launch/hunt_test.py`
+  (two-turn canary test, `--selftest`, exit code = verdict). Pre-checked without a GPU:
+  `bash -n`, `py_compile`, `--selftest`, and a full end-to-end pass against a mock server with
+  the real response shape (usage/timings top-level, `arguments` a JSON string) — clean run
+  exits 0, a `cam`→`359` + dropped-quote corruption (the production signature) exits 1 with
+  positioned snippets.
+- **2026-11-30 — accept path and prefill head handoff ruled out.** `accept` is strict in both
+  branches (greedy: `draft[j] == res[j]` only; sampling: position-keyed exact draws); the
+  resumed-prefill head placement is shape-aware (`verify_async`, `final_top16`). A garbled
+  token requires the target's state or the `res` source to be wrong. The fork
+  `detach_shared` path is dead at NP=1 (guarded by `shared_upto() > 0`) and bumps `kv_gen`
+  through `fill_kv_pages` where it does run; `swap_seq` keeps the generation and the page
+  table swapped together, so no stale-graph path shows in the code. Leads 1 (restored-state
+  fidelity) and 2 (graph staleness) remain the suspects the arms will separate.
