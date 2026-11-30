@@ -1749,12 +1749,13 @@ public:
             gen.drafted += uint64_t(n - 1);
             gen.accepted += uint64_t(j);
             bool hit_eos = false;
-            for (int i = 1; i <= j && gen.out.size() < gen.count; ++i) {
+            int eos_at = -1;
+            for (int i = 1; i <= j && gen.out.size() < gen.count && !hit_eos; ++i) {
                 gen.out.push_back(in[size_t(c0 + path[size_t(i)])]);
-                hit_eos |= in[size_t(c0 + path[size_t(i)])] == stop_;
+                if (in[size_t(c0 + path[size_t(i)])] == stop_) { hit_eos = true; eos_at = i; }
             }
             const uint32_t bonus = res[size_t(c0 + path.back())];
-            if (gen.out.size() < gen.count) gen.out.push_back(bonus);
+            if (!hit_eos && gen.out.size() < gen.count) gen.out.push_back(bonus);
             bool contiguous = true;
             for (int i = 0; i <= j; ++i) contiguous &= path[size_t(i)] == i;
             if (!contiguous) {  // accepted path -> columns c0 .. c0 + j of this slot's stash / features, K/V at pos ..
@@ -1785,13 +1786,17 @@ public:
                 tqllm_cuda::gather_path(d_gdesc.as<tqllm_cuda::PathGather>(), int(gd.size()), d_tcols.as<int>(), j + 1,
                                         int(gen.pos), stream);
             }
+            // the reply ends at an EOS accepted before the path's end: the state stops before the EOS (the tokens
+            // accepted past it stay uncommitted and the next prefill overwrites their rows), so the live end is the
+            // reply's end; path[eos_at] is the EOS itself, so the prefix before it is path[0 .. eos_at - 1]
+            const int a = hit_eos ? eos_at : j + 1;
             last_n = n;
             stash_col0 = c0;
-            commit(j + 1);
+            commit(a);
             stash_col0 = 0;
-            dflash_inject(v_feat.as<bf16>() + size_t(c0) * nf * H, j + 1, gen.pos);
-            gen.pending = bonus;
-            gen.pos += uint32_t(j + 1);
+            dflash_inject(v_feat.as<bf16>() + size_t(c0) * nf * H, a, gen.pos);
+            gen.pending = hit_eos ? in[size_t(c0 + path[size_t(eos_at)])] : bonus;
+            gen.pos += uint32_t(a);
             if (hit_eos || gen.out.size() >= gen.count || gen.pending == stop_) gen.done = true;
         }
         for (int i = 0; i < ns; ++i) {

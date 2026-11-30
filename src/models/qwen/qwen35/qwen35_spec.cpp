@@ -592,18 +592,22 @@ void Qwen35Engine::dflash_step(const int * slots, int ns, bool * done) {
         gen.drafted += draft.size();
         gen.accepted += uint64_t(j);
         bool hit_eos = false;
-        for (int k = 0; k < j && gen.out.size() < gen.count && !hit_eos; ++k) {  // the reply ends at an accepted EOS
-            gen.out.push_back(draft[size_t(k)]);
-            hit_eos = draft[size_t(k)] == stop_;
+        int eos_at = -1;
+        for (int i = 0; i < j && gen.out.size() < gen.count && !hit_eos; ++i) {  // the reply ends at an accepted EOS
+            gen.out.push_back(draft[size_t(i)]);
+            if (draft[size_t(i)] == stop_) { hit_eos = true; eos_at = i; }
         }
         if (!hit_eos && gen.out.size() < gen.count) gen.out.push_back(r[j]);
+        // the reply ends at an EOS accepted before the path's end: the state stops before the EOS (the tokens accepted
+        // past it stay uncommitted and the next prefill overwrites their rows), so the live end is the reply's end
+        const int a = hit_eos ? eos_at + 1 : j + 1;
         last_n = g.n;
         stash_col0 = g.col0;
-        commit(j + 1);
+        commit(a);
         stash_col0 = 0;
-        if (dfl.present && hp.head_here) dflash_inject(v_feat.as<bf16>() + size_t(g.col0) * nf * H, j + 1, gen.pos);
-        gen.pending = r[j];
-        gen.pos += uint32_t(j + 1);
+        if (dfl.present && hp.head_here) dflash_inject(v_feat.as<bf16>() + size_t(g.col0) * nf * H, a, gen.pos);
+        gen.pending = hit_eos ? draft[size_t(eos_at)] : r[j];
+        gen.pos += uint32_t(a);
         if (hit_eos || gen.out.size() >= gen.count || gen.pending == stop_) gen.done = true;
         done[i] = gen.done;
     }
@@ -786,11 +790,18 @@ bool Qwen35Engine::dflash_advance() {
         gen.drafted += uint64_t(n - 1);
         gen.accepted += uint64_t(j);
         bool hit_eos = false;
+        int eos_at = -1;
         for (int i = 1; i <= j && out.size() < count && !hit_eos; ++i) {  // the reply ends at an accepted EOS
             out.push_back(in[size_t(path[size_t(i)])]);
-            hit_eos = in[size_t(path[size_t(i)])] == stop_;
+            if (in[size_t(path[size_t(i)])] == stop_) { hit_eos = true; eos_at = i; }
         }
         if (!hit_eos && out.size() < count) out.push_back(bonus);
+        // the reply ends at an EOS accepted before the path's end: the state stops before the EOS (the tokens accepted
+        // past it stay uncommitted and the next prefill overwrites their rows), so the live end is the reply's end and
+        // the finish extends the prompt cache to it; a full-path commit would sit the state past the EOS, where no
+        // client's next prompt can match, and the extension at finish would be skipped. The root sits at `pos`, so
+        // path[0 .. eos_at - 1] is the prefix before the EOS (path[eos_at] is the EOS itself)
+        const int a = hit_eos ? eos_at : j + 1;
         const auto t3 = now();
         bool contiguous = true;
         for (int i = 0; i <= j; ++i) contiguous &= path[size_t(i)] == i;
@@ -826,33 +837,32 @@ bool Qwen35Engine::dflash_advance() {
             if (pend_k) cur = (cur + 1) % NSLOT;  // this verify wrote the previous path's state into slot cur + 1
             pend_sp = sp;
             sp ^= 1;
-            set_pending(j + 1);
+            set_pending(a);
             last_n = 0;
-            if (hp.head_here) dflash_inject(v_feat.as<bf16>(), j + 1, pos);
+            if (hp.head_here) dflash_inject(v_feat.as<bf16>(), a, pos);
         } else if (dfl_fixed_grids() && hp.head_here) {
             // commit + inject as one graph: ~110 small launches otherwise leave the GPU waiting on the host
-            const int k = j + 1;
-            if (k > last_n) throw std::runtime_error("commit: accepted count out of range");
+            if (a > last_n) throw std::runtime_error("commit: accepted count out of range");
             set_dpos(pos);
-            const bool replay = k < last_n || !gdn_whole(last_n);
-            const uint64_t key = uint64_t(k) | (uint64_t(replay) << 8) | (uint64_t(cur) << 16) |
+            const bool replay = a < last_n || !gdn_whole(last_n);
+            const uint64_t key = uint64_t(a) | (uint64_t(replay) << 8) | (uint64_t(cur) << 16) |
                                  (uint64_t(sp) << 24) | (uint64_t(active) << 32);
             ck(cudaGraphLaunch(cached_graph(kGraphCommit, key, [&] {
-                if (replay) commit_body(k);
-                dflash_inject_body(v_feat.as<bf16>(), k);
+                if (replay) commit_body(a);
+                dflash_inject_body(v_feat.as<bf16>(), a);
             }), stream));
             cur = (cur + 1) % NSLOT;
             last_n = 0;
         } else {
-            commit(j + 1);
-            if (hp.head_here) dflash_inject(v_feat.as<bf16>(), j + 1, pos);
+            commit(a);
+            if (hp.head_here) dflash_inject(v_feat.as<bf16>(), a, pos);
         }
         if (prof) {
             sync_ck();
             gen.t_tail += ms(t3, now());
         }
-        pending = bonus;
-        pos += uint32_t(j + 1);
+        pending = hit_eos ? in[size_t(path[size_t(eos_at)])] : bonus;
+        pos += uint32_t(a);
         if (hit_eos) gen.done = true;
     } else {
         const auto t0 = now();
@@ -889,20 +899,26 @@ bool Qwen35Engine::dflash_advance() {
         gen.drafted += draft.size();
         gen.accepted += j;
         bool hit_eos = false;
+        int eos_at = -1;
         for (int i = 0; i < j && out.size() < count && !hit_eos; ++i) {  // the reply ends at an accepted EOS
             out.push_back(draft[i]);
-            hit_eos = draft[i] == stop_;
+            if (draft[i] == stop_) { hit_eos = true; eos_at = i; }
         }
         if (!hit_eos && out.size() < count) out.push_back(res[j]);
+        // the reply ends at an EOS accepted before the path's end: the state stops before the EOS (the tokens accepted
+        // past it stay uncommitted and the next prefill overwrites their rows), so the live end is the reply's end and
+        // the finish extends the prompt cache to it; a full-path commit would sit the state past the EOS, where no
+        // client's next prompt can match, and the extension at finish would be skipped
+        const int a = hit_eos ? eos_at + 1 : j + 1;
         const auto t3 = now();
-        commit(j + 1);
-        if (hp.head_here) dflash_inject(v_feat.as<bf16>(), j + 1, pos);  // real features of the accepted positions
+        commit(a);
+        if (hp.head_here) dflash_inject(v_feat.as<bf16>(), a, pos);  // real features of the committed positions
         if (prof) {
             sync_ck();
             gen.t_tail += ms(t3, now());
         }
-        pending = res[j];
-        pos += uint32_t(j + 1);
+        pending = hit_eos ? draft[size_t(eos_at)] : res[j];
+        pos += uint32_t(a);
         if (hit_eos) gen.done = true;
     }
     if (out.size() >= count || pending == stop_) gen.done = true;
@@ -1132,18 +1148,23 @@ bool Qwen35Engine::mtp_advance() {
     ++gen.steps;
     gen.drafted += uint64_t(D);
     gen.accepted += uint64_t(j);
+    int eos_at = -1;
     for (int i = 0; i < j && gen.out.size() < gen.count; ++i) {
         gen.out.push_back(draft[size_t(i)]);
         if (draft[size_t(i)] == stop_) {
             gen.done = true;
+            eos_at = i;
             break;
         }
     }
     if (!gen.done && gen.out.size() < gen.count) gen.out.push_back(res[size_t(j)]);
-    commit(j + 1);
+    // the reply ends at an EOS accepted before the path's end: the state stops before the EOS (the tokens accepted
+    // past it stay uncommitted and the next prefill overwrites their rows), so the live end is the reply's end
+    const int a = eos_at >= 0 ? eos_at + 1 : j + 1;
+    commit(a);
     const uint32_t repair_pos = gen.pos + 1;
-    gen.pos += uint32_t(j + 1);
-    gen.pending = res[size_t(j)];
+    gen.pos += uint32_t(a);
+    gen.pending = eos_at >= 0 ? draft[size_t(eos_at)] : res[size_t(j)];
     gen.done |= gen.out.size() >= gen.count || gen.pending == stop_;
     if (!hp.head_here) {
         draft.clear();

@@ -449,3 +449,43 @@ Correlate every garbled run with: the resume boundary (`pcimg`), whether a park 
   "say ok"), as expected. Remaining open item: the `pc_seq` extension skip at
   tool-call finishes (the "+56" telemetry artifact, answered above) — a separate
   bookkeeping defect, to chase when this is released.
+- **2026-11-30 — the `pc_seq` extension skip: root cause and fix (bookkeeping defect).**
+  The extension at finish (`dflash_finish`) runs only while
+  `pc_seq.size() == P && gen.pos >= P && gen.pos - P <= gen.out.size()`, and it
+  is what makes the reply's end a resumable point: it appends
+  `out[0, pos - P)` to `pc_seq` and sets `pc_live`, so the next turn's prefill
+  resumes at the live end instead of the last prefill boundary (the prompt
+  end). The invariant it relies on is `out.size() == pos - P + 1` with
+  `out.back()` the pending token at `pos` (not committed, no cached row of its
+  own): then `pos - P <= out.size()` always holds and the extension appends
+  everything but the trailing pending token. The invariant breaks exactly when
+  the turn's final verify step accepts an EOS *before the end of the accepted
+  path* (overshoot): `out` stops at the EOS, but the old code committed the
+  whole path (`commit(j + 1)`, `pos += j + 1`), so `pos - P` outgrew
+  `out.size()` by the number of tokens accepted past the EOS, the gate failed,
+  `pc_live` stayed false, and the next turn resumed at the prompt boundary —
+  re-prefilling the whole assistant reply. Tool-call turns always end with an
+  EOS and the DFlash tree routinely accepts drafts past it, so the extension
+  was skipped on most finishes; the "+56" client value (6017 vs the true 5961
+  live end) is the telemetry fingerprint of the skipped extension (the client
+  then sees T2's own prefill instead of the resumed live end).
+  Fix: when the EOS is accepted before the path's end, stop the state *before*
+  the EOS — commit only the prefix, so the live end is the reply's end and the
+  finish-time extension runs unchanged. In every decode path the accepted
+  count becomes `a = eos_at + 1` on chain paths (the pending token sits at
+  `pos`, `draft[eos_at]` the EOS at `pos + 1 + eos_at`) and `a = eos_at` on
+  tree paths (the root sits at `pos`, so `path[eos_at]` *is* the EOS at
+  `pos + eos_at`); `commit(a)` / `set_pending(a)`, the drafter-ring inject
+  takes the first `a` rows, `pending` becomes the EOS token, `pos += a`.
+  Sites: `dflash_advance` linear and tree (defer / fused-graph / plain
+  sub-branches — the graph key picks up `a`, so each count gets its own
+  capture), the batched path in `dflash_step`, `mtp_advance` (not active in
+  the hunt config, fixed for completeness), and `tree_step_batch` in the
+  engine header. The overshoot rows past the live end (KV rows, drafter ring,
+  stash columns) are harmless: nothing reads them before the next request's
+  prefill overwrites every position from the live end on (the next prompt is
+  strictly longer: reply + EOS + new content), and the park blob stores rows
+  `[0, pos)` only. Expected telemetry after the fix: every T2 resumes at the
+  live end (client verdict `live-end`, `t2_reused ≈ pt1 + ct1`, where the
+  live arm previously showed `prompt-end` ≈ the prompt boundary) and the
+  +56-style values are gone; the park-arm run stays 5/5 clean.
