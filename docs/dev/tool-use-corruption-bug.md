@@ -122,13 +122,13 @@ the park; it cannot resume stale in-slot state.
 
 ## What remains, ranked
 
-1. **Restored-state numerical fidelity (the prime suspect, shared with the repeat bug).** The
-   park copy is byte-exact for KV rows, but the recurrent state at the boundary is only as good
-   as its capture plus the in-place update paths (`gdn_whole` vs stash-replay, deferred replay).
-   `bug-hunt-repeat-output.md` already established that the *target* must predict the wrong
-   continuation after a park restore — a state defect, not a draft defect. Garbled tool
-   arguments are the same defect at a different severity (the repeat bug saw the old refusal in
-   the same loop). First experiment: prove or kill this.
+1. **Restored-state fidelity of the park round trip (proven reproducible, shared with the repeat
+   bug).** The park copy is byte-exact for KV rows in code, but the recurrent state at the
+   boundary is only as good as its capture plus the in-place update paths (`gdn_whole` vs
+   stash-replay, deferred replay). The 3090 run of 2026-11-30 (progress log) proved it: the
+   live-end resume is clean 5/5, the park round trip garbles 5/5. The defect is in the
+   save/restore, and is now to be *localized* (rows vs conv/rec state vs drafter ring vs
+   bookkeeping; the +56 boundary anomaly below is a further clue).
 2. **Graph-replay staleness on the decode verify.** Decode runs on captured graphs keyed by
    `(n, cur, sp, bucket, kv_gen, active, tree_step, ...)` (`qwen35_engine.hpp:1110-1114`);
    `kv_gen` was the P1 fix (`9fe88d8`). Every *content* the graph reads — stash buffers,
@@ -257,6 +257,12 @@ Correlate every garbled run with: the resume boundary (`pcimg`), whether a park 
 ## Open questions
 
 - Does the garbling need the park round trip, or does it hit the pure live-end resume too?
+  — **Answered 2026-11-30 (3090): it needs the round trip.** The pure live-end resume is clean
+  5/5 at the same resume depth; the park arm garbles 5/5.
+- What is the +56 boundary? On two garbled park runs, `t2_reused` was stored + 56 — a resume
+  position *past* the stored conversation, ~5 tokens short of the whole turn-2 prompt, which
+  `pc_best` cannot return from the states the code shows in the slot at that point. The
+  `TQLLM_DEBUG=pcimg` log of the next run should show what the slot actually held.
 - Do the park arm and the control agree on `tf_dump` at the first position after the resume?
 - Is the repeat bug (`bug-hunt-repeat-output.md`) the same defect at another severity?
 - Does the production park ever hit the 16 GiB budget (monitor `refused` / `no_room`)?
@@ -296,3 +302,23 @@ Correlate every garbled run with: the resume boundary (`pcimg`), whether a park 
   `--selftest`, plus mock-server runs for clean (exit 0), corrupted (exit 1, positioned
   snippets) and no-resume (exit 2). **Next: re-run the `base` arm — both shapes should now
   show `t2_reused ≈ pt1 + ct1`; anything else is flagged by the client itself.**
+- **2026-11-30 — reproduced: the bug is the park round trip.** Host re-run of the `base` arm
+  (3090, cc 8.6, defer off) with the full-echo client. `--side 0`: 5/5 clean, every run
+  resuming exactly at the stored live end (`t2_reused` == `pt1 + ct1`, e.g. 5961/5961).
+  `--side 1`: **5/5 wrong** — two runs garbled the canary inside the tool arguments with the
+  exact production signature (`batcher`→`camera`, `0016`→`0026`, `quorum19`→`camber39`,
+  `# 0x359`→`# 0伴`), three runs dropped the tool call entirely (plain `saved` / empty reply,
+  one runaway to 12.8K tokens). The production symptom is now reproducible on demand, and the
+  live-end resume is exonerated at the same resume depth: the damage happens in the park
+  save/restore.
+  **The +56 anomaly.** On the two garbled runs `t2_reused` was stored + 56 (6017 against a
+  stored 5961; 5952 against 5896) — a resume boundary *beyond* the stored conversation, ~5
+  tokens short of the entire turn-2 prompt. `pc_best` only returns positions within the slot's
+  `pc_seq` (engine.hpp: `n <= seq.size()`), and `last_reused = P0` is written once, before the
+  prefill (qwen35_spec.cpp:433) — so at the turn-2 match the slot must have held a 6017-token
+  live conversation (the turn-2 prompt minus a 5-token tail), which no static read of
+  park_swap / park_live / pc_match produces: for run 1 the park held exactly one 5961-token
+  blob and the slot's own state was that blob restored. The next run captures the server log
+  (`TQLLM_DEBUG=pcimg`, now passed through by `hunt-serve.sh`; `TQLLM_KV_DUMP` is passed
+  through too) to see what the slot actually held, and can byte-diff the restored rows against
+  a live run's rows if the log does not settle it.
