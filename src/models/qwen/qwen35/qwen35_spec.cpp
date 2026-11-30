@@ -391,6 +391,7 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
             throw;
         }
         if (const char * kv_dump_path = std::getenv("TQLLM_KV_DUMP")) kv_dump(kv_dump_path);  // after every prefill
+        if (const char * kv_hash_spec = std::getenv("TQLLM_KV_HASH")) kv_hash(kv_hash_spec, P, P0);  // same, hashed + bounded
         if (tf_host) {
             if (FILE * f = std::fopen(tf_path, "w")) {
                 for (uint32_t i = 0; i < P; ++i)

@@ -259,10 +259,22 @@ Correlate every garbled run with: the resume boundary (`pcimg`), whether a park 
 - Does the garbling need the park round trip, or does it hit the pure live-end resume too?
   — **Answered 2026-11-30 (3090): it needs the round trip.** The pure live-end resume is clean
   5/5 at the same resume depth; the park arm garbles 5/5.
-- What is the +56 boundary? On two garbled park runs, `t2_reused` was stored + 56 — a resume
-  position *past* the stored conversation, ~5 tokens short of the whole turn-2 prompt, which
-  `pc_best` cannot return from the states the code shows in the slot at that point. The
-  `TQLLM_DEBUG=pcimg` log of the next run should show what the slot actually held.
+- What was the +56 boundary? — **Answered 2026-11-30 (pcimg log): a telemetry artifact.** All
+  five park-arm T2s resumed exactly at the parked live end (5961/5896/5919/5959/5850, each
+  "resume at N (last message)" + "N of M prompt tokens reused"). The 6017/5952 the client saw in
+  runs 1–2 are those runs' *own* T2 `pc_snap` values, reported instead of P0 because the
+  `dflash_finish` extension of `pc_seq` did not happen when T2 ended with a tool call (see the
+  bookkeeping item below). No resume past the stored boundary.
+- **Separate bookkeeping defect: some tool-call finishes skip the `pc_seq` extension.** On the
+  runs whose T2 ended with a tool call (runs 1–2), the next request's log shows the slot "kept
+  <prompt only>" with `pc_live` false — the decode finished (the rows and tokens exist) but the
+  live boundary was never extended past the prompt end (the extension is
+  qwen35_spec.cpp:921-923, gated on `pc_seq.size() == P && gen.pos - P <= gen.out.size()`), so
+  the next turn would resume at a prompt boundary, not the live end. Runs 3–5 (stop-finished)
+  extended normally. Note the T1s *were* extended (the park held the 5961-token live end, so the
+  side-request swap took the `park_live` path), which makes the skip condition-specific rather
+  than "every tool-call finish". Chase after the main bug; it explains the +56 telemetry but
+  does not by itself corrupt anything (the rows are all present).
 - Do the park arm and the control agree on `tf_dump` at the first position after the resume?
 - Is the repeat bug (`bug-hunt-repeat-output.md`) the same defect at another severity?
 - Does the production park ever hit the 16 GiB budget (monitor `refused` / `no_room`)?
@@ -322,3 +334,32 @@ Correlate every garbled run with: the resume boundary (`pcimg`), whether a park 
   (`TQLLM_DEBUG=pcimg`, now passed through by `hunt-serve.sh`; `TQLLM_KV_DUMP` is passed
   through too) to see what the slot actually held, and can byte-diff the restored rows against
   a live run's rows if the log does not settle it.
+- **2026-11-30 — pcimg log analyzed; next round armed (TQLLM_KV_HASH).** The log from the
+  park-arm run overturns the "+56 anomaly": all five T2s resumed exactly at the parked live end
+  ("resume at N (last message)" at 5961/5896/5919/5959/5850, "N of M prompt tokens reused").
+  The 6017/5952 the client saw in runs 1–2 are those runs' own T2 `pc_snap` values, reported in
+  place of P0 because the `pc_seq` extension was skipped when T2 ended with a tool call (the
+  bookkeeping item above) — a telemetry artifact, no resume past the stored boundary. Side
+  request facts: 73-token prompt, 192-token conversation (the model reasoned ~119 tokens before
+  "ok" — `max_tokens=8` caps content only), last-message boundary 68.
+  Static elimination, this round: `kv_table_h` staleness (the single-slot scenario never
+  remaps the slot's pages; `fill_kv_pages` re-runs on every re-reserve/detach), conv/rec parity
+  (`cur` flips on every conv_step / conv_multi / commit / flush_pending, so "live conv is in
+  `conv_slot(l, cur)`" holds at every capture and restore point; `pc_copy_dir` targets
+  `conv_slot(l, cur)` symmetrically), and the `kv_kept_rows` branch choice (in the paged store
+  `kv_seq->base()` is null, so the flat contiguous-copy branch never fires). What remains
+  unprovable statically: byte fidelity of the park round trip itself (rows / conv / rec /
+  drafter ring).
+  New hook: `TQLLM_KV_HASH=PATH[:ROWS]` (default 8192), called after every prefill next to
+  `TQLLM_KV_DUMP` — one FNV-1a line per KV row of [0, rows) across all own attention layers
+  (K then V), one line per recurrent layer (the state the prefill left in `conv_slot(l, cur)`
+  + `rec_buf(l)`), plus a `# prompt=… reused=…` trailer. The full-store `kv_dump` is ~25 GB at
+  production context; this is a few hundred KB. `hunt-serve.sh` passes the variable through.
+  Next host run (two arms, same run numbers, greedy sampling makes T1 token-identical across
+  arms, so the comparison is valid): live arm `--side 0` then park arm `--side 1`, each with
+  `TQLLM_KV_HASH=/tmp/kvh.txt:6100` and `--runs 2`, copying the dump out between arms
+  (`podman cp tqllm-hunt:/tmp/kvh.txt /tmp/kvh-<arm>.txt`). The file holds the last prefill's
+  state (each run's T2). Diffing the two: rows [0, P0) differing → row round-trip defect,
+  first differing row localizes it; rows equal and rec lines differ → conv/rec restore defect;
+  everything equal → the resume state is identical and the defect is in the T2 decode (next
+  step then: the `nodraft` arm, zero new code).

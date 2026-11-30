@@ -23,8 +23,9 @@
 #
 # Env (same defaults as run-server.sh): PORT NP SLOT_CTX KV MODELS MODEL
 # HEAD_HOST BIN DOCKER IMAGE PARK_MB, plus NO_BUILD=1 to skip the build step,
-# and TQLLM_DEBUG / TQLLM_KV_DUMP (passed through to the container; the dump
-# lands in the container's /tmp, copy it out with: podman cp tqllm-hunt:/tmp/FILE .)
+# and TQLLM_DEBUG / TQLLM_KV_DUMP / TQLLM_KV_HASH (passed through to the
+# container; the dumps land in the container's /tmp, copy them out with:
+# podman cp tqllm-hunt:/tmp/FILE .)
 #
 set -euo pipefail
 
@@ -129,6 +130,7 @@ if [ "$DOCKER" = docker ]; then GPU=(--gpus all); else GPU=(--device nvidia.com/
 DBG=()
 if [ -n "${TQLLM_DEBUG:-}" ]; then DBG+=(-e "TQLLM_DEBUG=$TQLLM_DEBUG"); fi
 if [ -n "${TQLLM_KV_DUMP:-}" ]; then DBG+=(-e "TQLLM_KV_DUMP=$TQLLM_KV_DUMP"); fi
+if [ -n "${TQLLM_KV_HASH:-}" ]; then DBG+=(-e "TQLLM_KV_HASH=$TQLLM_KV_HASH"); fi
 
 echo "== hunt arm: $ARM"
 echo "   binary   $BIN"

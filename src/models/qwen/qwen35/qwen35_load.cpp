@@ -626,6 +626,68 @@ void Qwen35Engine::kv_dump(const char * path) {
                  (long long)pg);
 }
 
+void Qwen35Engine::kv_hash(const char * spec, uint32_t prompt, uint32_t reused) {
+    // spec = PATH[:ROWS] (ROWS defaults to 8192). After a prefill, one line per KV row of [0, rows) — the
+    // FNV-1a of that row's bytes over every own attention layer (K then V) — then one line per recurrent
+    // layer: the state the prefill left in conv_slot(l, cur) and rec_buf(l). Two runs of the same prompt
+    // must agree on every line; a park round trip that is not byte-exact shows up as the first row that
+    // differs, a bad recurrent restore in the rec lines. The full kv_dump would be ~25 GB at production
+    // context, so this hashes instead of copying. Paged store only (the hunt's base arm).
+    std::string path;
+    long long rows = 8192;
+    if (const char * colon = std::strrchr(spec, ':')) {
+        path.assign(spec, colon - spec);
+        rows = std::stoll(colon + 1);
+    } else path = spec;
+    FILE * f = std::fopen(path.c_str(), "wb");
+    if (!f) throw std::runtime_error(std::string("kv_hash: cannot open ") + path);
+    if (!kv_pages.p) throw std::runtime_error("kv_hash: the paged store only");
+    const int64_t pr = kv_seq->page();
+    const int64_t npl = (int64_t(context_) + pr - 1) / pr;
+    const size_t krow = kv_row_bytes(true), vrow = kv_row_bytes(false);
+    if (rows < 1) rows = 1;
+    if (rows > int64_t(context_)) rows = int64_t(context_);
+    std::vector<char> pagebuf(size_t(pr) * size_t(krow > vrow ? krow : vrow));
+    const auto fnv = [](const unsigned char * b, size_t n, uint64_t & h) {
+        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 0x100000001b3ULL; }
+    };
+    std::vector<uint64_t> rh(size_t(rows), 0xcbf29ce484222325ULL);
+    for (size_t a = 0, ai = 0; a < key_cache.size(); ++a) {
+        if (!key_cache[a].pages) continue;  // paged store: only the own attention layers have pages
+        const int64_t * kt = kv_table_h.data() + size_t(ai) * 2 * npl, * vt = kt + npl;
+        for (int side = 0; side < 2; ++side) {
+            const int64_t * tab = side ? vt : kt;
+            const size_t row = side ? vrow : krow;
+            for (int64_t p = 0; p * pr < rows; ++p) {
+                const size_t n0 = size_t(p) * size_t(pr);
+                const size_t n1 = size_t(rows) < n0 + size_t(pr) ? size_t(rows) : n0 + size_t(pr);
+                ck(cudaMemcpy(pagebuf.data(), tab[p], size_t(pr) * row, cudaMemcpyDeviceToHost));
+                const unsigned char * b = reinterpret_cast<const unsigned char *>(pagebuf.data());
+                for (size_t r = n0; r < n1; ++r) fnv(b + (r - n0) * row, row, rh[r]);
+            }
+        }
+        ++ai;
+    }
+    for (int64_t r = 0; r < rows; ++r)
+        std::fprintf(f, "row %07lld %016llx\n", (long long)r, (unsigned long long)rh[size_t(r)]);
+    const size_t cb = conv_bytes(), rb = rec_bytes(), nl = conv_state.size() / NSLOT;
+    const size_t sbn = cb > rb ? cb : rb;
+    std::vector<char> sb(sbn);
+    for (uint32_t l = 0; l < nl; ++l) {
+        if (!conv_state[size_t(l) * NSLOT].p) continue;
+        uint64_t hc = 0xcbf29ce484222325ULL, hr = hc;
+        ck(cudaMemcpy(sb.data(), conv_slot(l, cur), cb, cudaMemcpyDeviceToHost));
+        fnv(reinterpret_cast<const unsigned char *>(sb.data()), cb, hc);
+        ck(cudaMemcpy(sb.data(), rec_buf(l), rb, cudaMemcpyDeviceToHost));
+        fnv(reinterpret_cast<const unsigned char *>(sb.data()), rb, hr);
+        std::fprintf(f, "rec %02u %016llx %016llx\n", l, (unsigned long long)hc, (unsigned long long)hr);
+    }
+    std::fprintf(f, "# prompt=%u reused=%u rows=%lld\n", prompt, reused, (long long)rows);
+    std::fclose(f);
+    std::fprintf(stderr, "tqllm: kv_hash: %s (%lld rows, prompt %u, reused %u)\n", path.c_str(), (long long)rows,
+                 prompt, reused);
+}
+
 void Qwen35Engine::allocate() {
     const size_t H = cfg.hidden, F = cfg.ffn, hd = cfg.head_dim;
     const size_t lk = size_t(cfg.lin_kheads) * cfg.lin_dk, lv = size_t(cfg.lin_vheads) * cfg.lin_dv;

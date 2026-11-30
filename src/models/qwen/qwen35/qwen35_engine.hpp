@@ -666,6 +666,10 @@ private:
     // All K/V cache bytes in position order, flat and paged alike (TQLLM_KV_DUMP byte-compares the two runs).
     void kv_dump(const char * path);
 
+    // Bounded variant of kv_dump for the tool-call hunt: per-row FNV-1a of the KV rows [0, rows) over all own
+    // attention layers, plus the recurrent state (conv_slot(l, cur) + rec_buf(l)) the prefill left behind.
+    void kv_hash(const char * spec, uint32_t prompt, uint32_t reused);
+
     void allocate();
 
     Buf v_x, v_m, v_r, v_np, v_in, v_o, v_core, v_act, v_xh, v_xf, v_px, v_pm, v_logits, v_tok, v_amax, v_q, v_qkvc, v_part;
