@@ -363,3 +363,23 @@ Correlate every garbled run with: the resume boundary (`pcimg`), whether a park 
   first differing row localizes it; rows equal and rec lines differ → conv/rec restore defect;
   everything equal → the resume state is identical and the defect is in the T2 decode (next
   step then: the `nodraft` arm, zero new code).
+- **2026-11-30 — first hash round: the defect is in the KV rows, not the recurrent state.**
+  Both dump files are the run-2 T2 prefill (trailers: prompt=5957 reused=5896, 6100 rows each;
+  the per-prefill `kv_hash` lines in the server logs confirm the prefill sequence: the park arm
+  has the two extra side-request prefills). The park arm garbled again (run 1 T2 ran away to
+  16384 tokens, run 2 dropped the tool call), the live arm is clean 2/2. All 6100 row hashes
+  differ between the arms — but the rec lines do not: layers 00–02 are bit-identical, the first
+  difference is layer 03. The first three linear-attention layers never touch the KV rows (their
+  conv/rec state is a pure function of the token stream), so three agreeing layers mean the token
+  stream and the trunk through them agreed, and the divergence enters exactly at the first
+  full-attention layer: **the corrupted component is the KV rows; the conv/rec state at the
+  resume is fine.** All-rows-differ at this stage is expected to be accumulated damage (the
+  park arm's R1 T2 ran away, so everything after it diverges), not the first round trip's own
+  footprint. One loose end the next round must settle: with R2 T1 a cold start in both arms
+  (reused=0, and `reset_state()` at pos 0 re-zeroes the recurrent state), rows [0,5896) should
+  be byte-identical across arms, so if they still differ the suspect is the restore *or* the
+  dump's row addressing itself. The hook now appends one block per prefill (header
+  `== prefill prompt=… reused=…`, rows capped at the prompt length, then the rec lines): the
+  R1 T1 block is a cold prefill in both arms with no park involvement, so it must agree — it is
+  the dump's own control — and the R1 T2 block is the first round trip (park: rows through
+  save+restore; live: in place), which localizes the damage on the rows vs. confirms them.

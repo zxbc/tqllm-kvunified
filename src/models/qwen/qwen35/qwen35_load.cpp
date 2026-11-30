@@ -627,19 +627,21 @@ void Qwen35Engine::kv_dump(const char * path) {
 }
 
 void Qwen35Engine::kv_hash(const char * spec, uint32_t prompt, uint32_t reused) {
-    // spec = PATH[:ROWS] (ROWS defaults to 8192). After a prefill, one line per KV row of [0, rows) — the
-    // FNV-1a of that row's bytes over every own attention layer (K then V) — then one line per recurrent
-    // layer: the state the prefill left in conv_slot(l, cur) and rec_buf(l). Two runs of the same prompt
-    // must agree on every line; a park round trip that is not byte-exact shows up as the first row that
-    // differs, a bad recurrent restore in the rec lines. The full kv_dump would be ~25 GB at production
-    // context, so this hashes instead of copying. Paged store only (the hunt's base arm).
+    // spec = PATH[:ROWS] (ROWS defaults to 8192). Appends one block per prefill: a header, one line per KV
+    // row of [0, min(rows, prompt)) — the FNV-1a of that row's bytes over every own attention layer (K then
+    // V) — then one line per recurrent layer: the state the prefill left in conv_slot(l, cur) and
+    // rec_buf(l). Rows past the prompt are never written, so the block covers exactly the written rows and
+    // two runs of the same prompt must agree block for block; a park round trip that is not byte-exact
+    // shows up as the first row that differs, a bad recurrent restore in the rec lines. The cold-prefill
+    // blocks (reused=0) of two arms must always agree — they are the dump's own control. The full kv_dump
+    // would be ~25 GB at production context, so this hashes instead of copying. Paged store only.
     std::string path;
     long long rows = 8192;
     if (const char * colon = std::strrchr(spec, ':')) {
         path.assign(spec, colon - spec);
         rows = std::stoll(colon + 1);
     } else path = spec;
-    FILE * f = std::fopen(path.c_str(), "wb");
+    FILE * f = std::fopen(path.c_str(), "ab");
     if (!f) throw std::runtime_error(std::string("kv_hash: cannot open ") + path);
     if (!kv_pages.p) throw std::runtime_error("kv_hash: the paged store only");
     const int64_t pr = kv_seq->page();
@@ -647,20 +649,22 @@ void Qwen35Engine::kv_hash(const char * spec, uint32_t prompt, uint32_t reused) 
     const size_t krow = kv_row_bytes(true), vrow = kv_row_bytes(false);
     if (rows < 1) rows = 1;
     if (rows > int64_t(context_)) rows = int64_t(context_);
+    const long long n = rows < long long(prompt) ? rows : long long(prompt);  // only the rows this prefill covers
+    std::fprintf(f, "== prefill prompt=%u reused=%u\n", prompt, reused);
     std::vector<char> pagebuf(size_t(pr) * size_t(krow > vrow ? krow : vrow));
-    const auto fnv = [](const unsigned char * b, size_t n, uint64_t & h) {
-        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 0x100000001b3ULL; }
+    const auto fnv = [](const unsigned char * b, size_t len, uint64_t & h) {
+        for (size_t i = 0; i < len; ++i) { h ^= b[i]; h *= 0x100000001b3ULL; }
     };
-    std::vector<uint64_t> rh(size_t(rows), 0xcbf29ce484222325ULL);
+    std::vector<uint64_t> rh(size_t(n), 0xcbf29ce484222325ULL);
     for (size_t a = 0, ai = 0; a < key_cache.size(); ++a) {
         if (!key_cache[a].pages) continue;  // paged store: only the own attention layers have pages
         const int64_t * kt = kv_table_h.data() + size_t(ai) * 2 * npl, * vt = kt + npl;
         for (int side = 0; side < 2; ++side) {
             const int64_t * tab = side ? vt : kt;
             const size_t row = side ? vrow : krow;
-            for (int64_t p = 0; p * pr < rows; ++p) {
+            for (int64_t p = 0; p * pr < n; ++p) {
                 const size_t n0 = size_t(p) * size_t(pr);
-                const size_t n1 = size_t(rows) < n0 + size_t(pr) ? size_t(rows) : n0 + size_t(pr);
+                const size_t n1 = size_t(n) < n0 + size_t(pr) ? size_t(n) : n0 + size_t(pr);
                 ck(cudaMemcpy(pagebuf.data(), reinterpret_cast<const void *>(static_cast<uintptr_t>(tab[p])), size_t(pr) * row,
                               cudaMemcpyDeviceToHost));
                 const unsigned char * b = reinterpret_cast<const unsigned char *>(pagebuf.data());
@@ -669,7 +673,7 @@ void Qwen35Engine::kv_hash(const char * spec, uint32_t prompt, uint32_t reused) 
         }
         ++ai;
     }
-    for (int64_t r = 0; r < rows; ++r)
+    for (int64_t r = 0; r < n; ++r)
         std::fprintf(f, "row %07lld %016llx\n", (long long)r, (unsigned long long)rh[size_t(r)]);
     const size_t cb = conv_bytes(), rb = rec_bytes(), nl = conv_state.size() / NSLOT;
     const size_t sbn = cb > rb ? cb : rb;
@@ -683,9 +687,8 @@ void Qwen35Engine::kv_hash(const char * spec, uint32_t prompt, uint32_t reused) 
         fnv(reinterpret_cast<const unsigned char *>(sb.data()), rb, hr);
         std::fprintf(f, "rec %02u %016llx %016llx\n", l, (unsigned long long)hc, (unsigned long long)hr);
     }
-    std::fprintf(f, "# prompt=%u reused=%u rows=%lld\n", prompt, reused, (long long)rows);
     std::fclose(f);
-    std::fprintf(stderr, "tqllm: kv_hash: %s (%lld rows, prompt %u, reused %u)\n", path.c_str(), (long long)rows,
+    std::fprintf(stderr, "tqllm: kv_hash: %s (+%lld rows, prompt %u, reused %u)\n", path.c_str(), (long long)n,
                  prompt, reused);
 }
 
