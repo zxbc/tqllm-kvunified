@@ -489,3 +489,17 @@ Correlate every garbled run with: the resume boundary (`pcimg`), whether a park 
   live end (client verdict `live-end`, `t2_reused ≈ pt1 + ct1`, where the
   live arm previously showed `prompt-end` ≈ the prompt boundary) and the
   +56-style values are gone; the park-arm run stays 5/5 clean.
+
+- **2026-11-30 — pc extension fix verified; both defects closed.**
+  Both arms, 5 runs each (tags `base-pcfix` / `base-pcfix-live`, 3090 host,
+  cc 8.6, defer off): 5/5 pass on the park arm (every T2 re-emits the 4 KiB
+  canary byte-for-byte — no regression on the main defect) and every run's
+  verdict flipped to `live-end`, `t2_reused` within the 4-token slack of
+  pt1 + ct1 (run 1 on both arms: pt=3180 ct=2781 reused=5960, stored
+  conversation 5961), where before the fix the live arm resumed at
+  `prompt-end` ≈ 3175 with the +56-style values. No +56 remains in either
+  arm. The deferred-commit branch (cc >= 10, the production GB10) is the
+  same change and gets its check on the next production rebuild. The fork
+  (zxbc/tqllm-kvunified) stays separate from upstream (now 1.9.0) until the
+  user's own testing of the build is done; porting the fix set (park fix
+  d9e7820 + this 0d83982 + this doc) to upstream is the standing open item.
