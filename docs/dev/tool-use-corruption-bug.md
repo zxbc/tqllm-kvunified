@@ -413,3 +413,27 @@ Correlate every garbled run with: the resume boundary (`pcimg`), whether a park 
   Run: park arm only (the live arm never parks) with `TQLLM_KV_HASH=/tmp/kvh.txt:8192
   TQLLM_PARK_HASH=/tmp/ph.txt`; send the small `ph` file, the `kvh` file is the ground truth for
   the prow comparison.
+- **2026-11-30 — root cause found: the drafter's ring overwrote the KV rows in the parked blob.**
+  The round-3 hashes decided it in one line: at save, the blob's row bytes (`rows=b6b494be…`)
+  already disagreed with a fresh device read of the same rows at the same instant
+  (`dev_rows=d7b39855…`), while `save part == take part` (the buffer survived the store intact),
+  `restored rows == save rows` (the restore faithfully round-trips what was saved), and `tbl=1`
+  (host and device page tables agree). The store, the pool, the table and the restore were
+  innocent from the start — the save itself captured wrong bytes. The defect: `kv_kept_rows`
+  takes `h` by value and returns the position past the rows, but `kept_blob_at` (and
+  symmetrically `restore_kept`) discarded the return value, so the drafter's K/V ring copies
+  started at the buffer beginning and clobbered the first `2*db*L` bytes of the just-written
+  KV row region. The saved blob therefore held the ring bytes at the front and the row bytes
+  shifted out of alignment behind them; the restore wrote that scrambled layout back into the
+  pages as rows. The drafter's ring round-tripped correctly (both sides read it from the same
+  wrong place), which is why the drafter kept accepting (draft=19632/14225) while the
+  generation was garbled. Every symptom falls out of this: all rows' hashes differ (each row's
+  hash spans all layers, the early layers' K bytes are inside the clobbered prefix), the first
+  divergent rec line is layer 03 (the first full-attention layer — layers 0-2 are linear and
+  KV-free), the restored rows match nothing (ring bytes + shifted rows), and the conv/rec
+  state (a separate part) survives. The bug only fires when a drafter is loaded (`db > 0`);
+  no-drafter runs park cleanly, which is why it stayed hidden. The production configuration
+  always runs the DFlash drafter, so every park round trip scrambled the first
+  full-attention layers' rows — the tool-call argument corruption. Fix: use the returned
+  pointer in both `kept_blob_at` and `restore_kept` (two lines). Verify with the same
+  park-arm run: both T2s must pass, and the save line must show `rows == dev_rows`.

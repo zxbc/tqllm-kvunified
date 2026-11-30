@@ -2011,7 +2011,7 @@ std::unique_ptr<StateBlob> Qwen35Engine::kept_blob_at(uint32_t pos, std::unique_
     if (pick < pool.size()) { kb = std::move(pool[pick]); pool.erase(pool.begin() + long(pick)); }
     else { if (!pool.empty()) pool.erase(pool.begin()); kb = {need, std::make_unique<HostBuf>(need)}; }
     char * h = static_cast<char *>(kb.buf->p);
-    kv_kept_rows(h, pos, true);
+    h = kv_kept_rows(h, pos, true);  // h moves past the rows: the drafter's ring goes after them, never over them
     for (size_t l = 0; db && l < dfl_kc.size(); ++l) {  // the drafter's cache, so a resumed conversation drafts as before
         ck(cudaMemcpyAsync(h, dfl_kc[l].p, db, cudaMemcpyDeviceToHost, stream)), h += db;
         ck(cudaMemcpyAsync(h, dfl_vc[l].p, db, cudaMemcpyDeviceToHost, stream)), h += db;
@@ -2066,7 +2066,7 @@ void Qwen35Engine::restore_kept(StateBlob & b, bool take_state) {
     if (const char * ph = std::getenv("TQLLM_PARK_HASH")) park_hash_take(ph, b);
     if (pend_k) set_pending(0);
     qsa.plan.unkeyed(0);  // token keys are not parked: the resumed rows stay dense
-    kv_kept_rows(h, snap, false);
+    h = kv_kept_rows(h, snap, false);  // the drafter's ring bytes sit after the rows in the blob, not at the start
     const size_t db = dfl_park_bytes(snap);
     for (size_t l = 0; db && l < dfl_kc.size(); ++l) {
         ck(cudaMemcpyAsync(dfl_kc[l].p, h, db, cudaMemcpyHostToDevice, stream)), h += db;
