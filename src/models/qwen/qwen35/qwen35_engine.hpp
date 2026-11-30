@@ -670,6 +670,17 @@ private:
     // attention layers, plus the recurrent state (conv_slot(l, cur) + rec_buf(l)) the prefill left behind.
     void kv_hash(const char * spec, uint32_t prompt, uint32_t reused);
 
+    // TQLLM_PARK_HASH=PATH — the hunt's round 3: hash the parked blob's KV part at save and take, and re-read the
+    // device rows at save and after the restore, so one run shows which step of the park round trip loses the bytes
+    // (docs/dev/tool-use-corruption-bug.md)
+    struct ParkRowMap { size_t bytes = 0, krow = 0, vrow = 0; std::vector<size_t> off; };
+    ParkRowMap park_row_map(uint32_t snap) const;
+    uint64_t park_row_hash(const unsigned char * buf, const ParkRowMap & m, uint32_t r) const;
+    std::unique_ptr<HostBuf> park_dev_rows(uint32_t snap);
+    void park_hash_save(const char * path, uint32_t pos, const StateBlob & b);
+    void park_hash_take(const char * path, const StateBlob & b);
+    void park_hash_restored(const char * path, uint32_t snap);
+
     void allocate();
 
     Buf v_x, v_m, v_r, v_np, v_in, v_o, v_core, v_act, v_xh, v_xf, v_px, v_pm, v_logits, v_tok, v_amax, v_q, v_qkvc, v_part;

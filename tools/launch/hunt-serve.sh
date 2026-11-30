@@ -131,6 +131,7 @@ DBG=()
 if [ -n "${TQLLM_DEBUG:-}" ]; then DBG+=(-e "TQLLM_DEBUG=$TQLLM_DEBUG"); fi
 if [ -n "${TQLLM_KV_DUMP:-}" ]; then DBG+=(-e "TQLLM_KV_DUMP=$TQLLM_KV_DUMP"); fi
 if [ -n "${TQLLM_KV_HASH:-}" ]; then DBG+=(-e "TQLLM_KV_HASH=$TQLLM_KV_HASH"); fi
+if [ -n "${TQLLM_PARK_HASH:-}" ]; then DBG+=(-e "TQLLM_PARK_HASH=$TQLLM_PARK_HASH"); fi
 
 echo "== hunt arm: $ARM"
 echo "   binary   $BIN"

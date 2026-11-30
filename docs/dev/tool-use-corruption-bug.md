@@ -383,3 +383,33 @@ Correlate every garbled run with: the resume boundary (`pcimg`), whether a park 
   R1 T1 block is a cold prefill in both arms with no park involvement, so it must agree — it is
   the dump's own control — and the R1 T2 block is the first round trip (park: rows through
   save+restore; live: in place), which localizes the damage on the rows vs. confirms them.
+- **2026-11-30 — round 2 of the hashes: the blob's KV bytes are wrong between save and restore.**
+  Per-prefill blocks landed. Control (R1 T1, a cold prefill in both arms, no park involved) is
+  **bit-identical** — the dump itself is sound. The first round trip (R1 T2): every restored row
+  differs from the original, from row 0 on; the offset probe (the hashes of restored rows 100 / 3000
+  / 5900) finds them **nowhere** in the original block — not a shifted copy; and the first 73
+  restored rows are not the side conversation's rows either (its own block P.2), so the restore did
+  not simply skip page 0. The rec lines of the same block match across arms again (layers 00-02
+  identical): the conv/rec state restore is correct. The defect is in the parked blob's KV bytes
+  alone — either the save captured garbage, or the buffer was clobbered while parked.
+- **2026-11-30 — round 3: hash the blob itself at save / take / restore (`TQLLM_PARK_HASH=PATH`).**
+  The static review closed the store and the pool: the local store moves blobs by `unique_ptr`
+  (contents are never touched); a buffer returns to `park_pool_` only when the blob's last
+  `shared_ptr` dies (`ParkOwn`); `park_swap` protects the incoming conversation before parking the
+  outgoing one, so even a single-space store cannot evict the blob it is about to take; `HostBuf`
+  is a per-instance `cudaHostAlloc` (no aliasing); the page table is built once at load (`reserve`
+  maps every page of the context; the slot is neither evicted nor forked in the single-slot
+  scenario), so save and restore address the same physical pages; `sync_ck` drains the stream
+  around every copy. What static review cannot prove is *which* of the remaining steps loses the
+  bytes, so the hook now logs, per park event: the FNV of the blob's KV part (at save and at take)
+  and a fresh read of the device rows at save and immediately after the restore (FNV of the whole
+  row region, plus per-row hashes in the kv_hash dump's format so they diff directly against the
+  dump blocks). The decision tree: `save rows == save dev` → the capture is faithful, else the D2H
+  fill itself is wrong; `save part == take part` → the buffer survived the store, else something
+  wrote into the pinned buffer while parked; `restored prow == save prow` → the restore landed
+  where the save read, else the host table and the device table the kernels read diverged (the
+  `tbl=` flag cross-checks the two tables directly). If all three hold and the post-prefill dump is
+  still garbage, the T2 prefill itself overwrote rows [0, P0) — the write path, not the park.
+  Run: park arm only (the live arm never parks) with `TQLLM_KV_HASH=/tmp/kvh.txt:8192
+  TQLLM_PARK_HASH=/tmp/ph.txt`; send the small `ph` file, the `kvh` file is the ground truth for
+  the prow comparison.

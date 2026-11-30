@@ -1,4 +1,5 @@
 // qwen35 engine: the forward pass (decode, prefill, layers). The class is declared in qwen35_engine.hpp.
+#include <cstdlib>
 #include <filesystem>
 #include "qwen35_engine.hpp"
 #include "calib_dump.hpp"
@@ -2054,6 +2055,7 @@ void Qwen35Engine::park_live() {
     pc_copy_dir(*state, true);  // the device recurrent state at the live end -> host
     auto b = kept_blob_at(pos, state, true);
     if (!b) return;
+    if (const char * ph = std::getenv("TQLLM_PARK_HASH")) park_hash_save(ph, pos, *b);
     // a park that cannot take it leaves the conversation in the slot only, which is where it already is
     (void)park_->put(std::move(*b));
 }
@@ -2061,6 +2063,7 @@ void Qwen35Engine::park_live() {
 void Qwen35Engine::restore_kept(StateBlob & b, bool take_state) {
     const uint32_t snap = b.meta.positions;
     char * h = const_cast<char *>(static_cast<const char *>(b.parts[0].data.get()));
+    if (const char * ph = std::getenv("TQLLM_PARK_HASH")) park_hash_take(ph, b);
     if (pend_k) set_pending(0);
     qsa.plan.unkeyed(0);  // token keys are not parked: the resumed rows stay dense
     kv_kept_rows(h, snap, false);
@@ -2070,6 +2073,7 @@ void Qwen35Engine::restore_kept(StateBlob & b, bool take_state) {
         ck(cudaMemcpyAsync(dfl_vc[l].p, h, db, cudaMemcpyHostToDevice, stream)), h += db;
     }
     sync_ck();
+    if (const char * ph = std::getenv("TQLLM_PARK_HASH")) park_hash_restored(ph, snap);
     pc_seq = b.meta.tokens;
     pc_img = b.meta.images;  // the images the restored prefix was built from
     pc_snap = snap;
@@ -2078,6 +2082,103 @@ void Qwen35Engine::restore_kept(StateBlob & b, bool take_state) {
     auto * own = take_state ? std::get_deleter<ParkOwn>(b.parts[1].data) : nullptr;
     if (own && own->buf) { pc_host.reset(own->buf); own->buf = nullptr; }  // the recurrent state comes back without a copy
     else { pc_host = std::make_unique<HostBuf>(b.parts[1].bytes); std::memcpy(pc_host->p, b.parts[1].data.get(), b.parts[1].bytes); }
+}
+
+// TQLLM_PARK_HASH=PATH — the round-3 discriminator for the tool-call hunt. At every park save it hashes the blob's
+// KV part and a fresh read of the device rows at the same instant; at the take it hashes the part again; after the
+// restore it re-reads the device rows. Reading the results: save rows == save dev -> the capture is faithful;
+// save part == take part -> the buffer survived the store; the post-restore prow lines == the save prow lines ->
+// the restore landed where the save read. The prow lines use the kv_hash dump's per-row definition (FNV-1a of the
+// row's bytes over every own attention layer, K then V), so they diff directly against a dump block of the same arm.
+namespace {
+uint64_t park_fnv(const unsigned char * b, size_t n, uint64_t h = 0xcbf29ce484222325ULL) {
+    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 0x100000001b3ULL; }
+    return h;
+}
+}  // namespace
+
+Qwen35Engine::ParkRowMap Qwen35Engine::park_row_map(uint32_t snap) const {
+    // the row region of the kept KV part: every own attention layer's K rows then V rows, snap rows each — the
+    // layout kv_kept_rows writes before kept_blob_at appends the drafter's ring
+    ParkRowMap m;
+    m.krow = kv_row_bytes(true);
+    m.vrow = kv_row_bytes(false);
+    for (const auto & k : key_cache)
+        if (k.p || k.pages) {
+            m.off.push_back(m.bytes);
+            m.bytes += m.krow * snap;
+            m.off.push_back(m.bytes);
+            m.bytes += m.vrow * snap;
+        }
+    return m;
+}
+
+uint64_t Qwen35Engine::park_row_hash(const unsigned char * buf, const ParkRowMap & m, uint32_t r) const {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t l = 0; l < m.off.size(); l += 2) {
+        h = park_fnv(buf + m.off[l] + size_t(r) * m.krow, m.krow, h);
+        h = park_fnv(buf + m.off[l + 1] + size_t(r) * m.vrow, m.vrow, h);
+    }
+    return h;
+}
+
+std::unique_ptr<HostBuf> Qwen35Engine::park_dev_rows(uint32_t snap) {
+    size_t need = 0;
+    for (const auto & k : key_cache)
+        if (k.p || k.pages) need += size_t(kv_row_bytes(true) + kv_row_bytes(false)) * snap;
+    auto s = std::make_unique<HostBuf>(need);
+    if (need) {
+        kv_kept_rows(static_cast<char *>(s->p), snap, true);
+        sync_ck();
+    }
+    return s;
+}
+
+void Qwen35Engine::park_hash_save(const char * path, uint32_t pos, const StateBlob & b) {
+    const unsigned char * d = static_cast<const unsigned char *>(b.parts[0].data.get());
+    const ParkRowMap m = park_row_map(pos);
+    auto dev = park_dev_rows(pos);
+    const unsigned char * dv = static_cast<const unsigned char *>(dev->p);
+    int tbl = 0;
+    if (kv_pages.p && !kv_table_h.empty()) {  // the kernels read the device table; the save reads the host one
+        std::vector<int64_t> dt(kv_table_h.size());
+        ck(cudaMemcpy(dt.data(), kv_pages.p, dt.size() * sizeof(int64_t), cudaMemcpyDeviceToHost));
+        tbl = dt == kv_table_h ? 1 : 0;
+    }
+    FILE * f = std::fopen(path, "ab");
+    if (!f) return;
+    std::fprintf(f, "== park save conv=%llu pos=%u part=%016llx rows=%016llx dev_rows=%016llx tbl=%d\n",
+                 (unsigned long long)b.meta.conv, pos, (unsigned long long)park_fnv(d, b.parts[0].bytes),
+                 (unsigned long long)park_fnv(d, m.bytes), (unsigned long long)park_fnv(dv, m.bytes), tbl);
+    const uint32_t n = pos < 3200u ? pos : 3200u;
+    for (uint32_t r = 0; r < n; ++r)
+        std::fprintf(f, "  prow %07u %016llx\n", r, (unsigned long long)park_row_hash(dv, m, r));
+    std::fclose(f);
+    std::fprintf(stderr, "tqllm: park_hash: %s (save conv=%llu pos=%u)\n", path, (unsigned long long)b.meta.conv, pos);
+}
+
+void Qwen35Engine::park_hash_take(const char * path, const StateBlob & b) {
+    const ParkRowMap m = park_row_map(b.meta.positions);
+    const unsigned char * d = static_cast<const unsigned char *>(b.parts[0].data.get());
+    FILE * f = std::fopen(path, "ab");
+    if (!f) return;
+    std::fprintf(f, "== park take conv=%llu pos=%u part=%016llx rows=%016llx\n", (unsigned long long)b.meta.conv,
+                 b.meta.positions, (unsigned long long)park_fnv(d, b.parts[0].bytes),
+                 (unsigned long long)park_fnv(d, m.bytes));
+    std::fclose(f);
+}
+
+void Qwen35Engine::park_hash_restored(const char * path, uint32_t snap) {
+    const ParkRowMap m = park_row_map(snap);
+    auto dev = park_dev_rows(snap);
+    const unsigned char * dv = static_cast<const unsigned char *>(dev->p);
+    FILE * f = std::fopen(path, "ab");
+    if (!f) return;
+    std::fprintf(f, "== park restored pos=%u rows=%016llx\n", snap, (unsigned long long)park_fnv(dv, m.bytes));
+    const uint32_t n = snap < 3200u ? snap : 3200u;
+    for (uint32_t r = 0; r < n; ++r)
+        std::fprintf(f, "  prow %07u %016llx\n", r, (unsigned long long)park_row_hash(dv, m, r));
+    std::fclose(f);
 }
 
 // the active slot's kept state -> the park (the slot is about to hold another conversation)
