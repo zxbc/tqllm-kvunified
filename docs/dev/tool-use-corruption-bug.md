@@ -188,19 +188,28 @@ production model, drafter and template, reasoning on — changing only the arm's
 
 `python3 tools/launch/hunt_test.py ...` — the test. Two turns plus an optional side request:
 turn 1 makes the model save a deterministic ~4 KiB canary (confusable words, numbers and hex,
-seeded by the run number) through a `write_file` tool call; `--side 1` fires one unrelated
-request in a different conversation, which at one slot parks the test conversation whole; turn 2
-must re-emit the same canary byte for byte. The canary lives in the user message, so the
-expected text is ground truth independent of the model's turn-1 output. Exit 0 only if every
-turn of every run matched; a mismatch prints positioned `expected/got` snippets.
+seeded by the run number) through a `write_file` tool call; the assistant's turn-1 reply is
+echoed back in full (content, `reasoning_content`, the tool calls verbatim with the raw
+arguments string, one `role:tool` result per call — the shape a real client sends, so the
+turn-2 prompt matches the stored conversation all the way to the live end); `--side 1` fires
+one unrelated request in a different conversation, which at one slot parks the test
+conversation whole; turn 2 must re-emit the same canary byte for byte. The canary lives in the
+user message, so the expected text is ground truth independent of the model's turn-1 output.
+Exit 0: every turn matched and the runs resumed; 1: a mismatch (garble), with positioned
+`expected/got` snippets; 2: everything matched but no run resumed (inconclusive).
 
 - `--side 0` — turn 2 resumes the still-live end (no park round trip).
 - `--side 1` — turn 2 resumes after a park save/restore round trip.
+- `--echo full|stub` — `full` (default) is the real-client echo; `stub` is the old short echo
+  (`{"role":"assistant","content":...}` only), kept for A/B.
 - `--runs N` — N fresh conversations (default 3).
 - `--tag NAME` — labels the summary line; use it to record which arm/config produced it.
+- Each run self-checks its resume from the telemetry and prints a verdict (`live-end`,
+  `prompt-end`, `shallow=N`, `none`): a run whose turn 2 did not resume (the park arm of the
+  old stub echo always did) is flagged as testing nothing, not counted as a pass.
 - Telemetry line per run: `pt`/`ct` token counts, `reused` = `timings.prompt_reused` (the
-  resume size — **check it**: a park arm must show a large `t2_reused`; a zero means the resume
-  did not happen and the run does not test the suspect path), `draft=x/y` the drafter's
+  resume size — `live-end` needs `t2_reused ≈ pt1 + ct1`; a zero means the resume did not
+  happen and the run does not test the suspect path), `draft=x/y` the drafter's
   proposes/accepts, `fin` the finish reason.
 
 ## A/B plan (host-side; note the host — 3090 cc 8.6 defer off vs GB10 cc >= 10 defer on)
@@ -208,6 +217,13 @@ turn of every run matched; a mismatch prints positioned `expected/got` snippets.
 One server start per arm (`bash tools/launch/hunt-serve.sh <arm>`), then the test for both
 resume shapes once it is healthy. Run `base` first — if its `--side 1` passes clean on the
 test host, note the host and the arm in every later run.
+
+With the full echo, both arms are expected to show a deep `t2_reused` (≈ `pt1 + ct1`, the
+whole turn-1 conversation) — that is the resume depth production actually hits. If a park arm
+prints `none` or `shallow`, the echo diverged from the tokens the model generated (formatting
+drift between the generated stream and the template re-render of the echoed message); the run
+is then inconclusive — retry (the canary changes per run) before drawing any conclusion, and
+if it persists, capture `TQLLM_DEBUG=pcimg` to see the boundary the server actually matched.
 
 ```bash
 bash tools/launch/hunt-serve.sh stop
@@ -262,3 +278,21 @@ Correlate every garbled run with: the resume boundary (`pcimg`), whether a park 
   through `fill_kv_pages` where it does run; `swap_seq` keeps the generation and the page
   table swapped together, so no stale-graph path shows in the code. Leads 1 (restored-state
   fidelity) and 2 (graph staleness) remain the suspects the arms will separate.
+- **2026-11-30 — first host run (base arm): the park arm was invalid; test client fixed.**
+  Host result: `--side 0` clean with `t2_reused ≈ pt1` (≈3175 of ≈3180 — a resume at the end
+  of the turn-1 *prompt*, the assistant's ~2.8K-token turn itself not in the matched prefix);
+  `--side 1` clean but with `t2_reused = 0` — the park arm never resumed, so it passed
+  trivially and says nothing about the park round trip. Root cause was the test client, not
+  the server: it echoed only `{"role":"assistant","content":"saved"}`, so the turn-2 prompt
+  diverged from the stored conversation right after the first user message (shared prefix
+  ≈ pt1). The only boundary at or below that depth that a park holds is gone after the
+  round trip (the park carries the live end, ≈ pt1 + ct1, which the diverged prefix can never
+  reach), hence `t2_reused = 0`. Note the live arm's ≈3175 boundary exists only in the live
+  slot — the side request overwrote it, which is consistent with the observation.
+  Fix, in `hunt_test.py`: the assistant's turn-1 reply is now echoed back in full (content +
+  `reasoning_content` + tool calls verbatim + a tool result per call, the real-client shape),
+  each run self-checks its resume depth from the telemetry and prints a verdict, and the exit
+  code is 2 when everything matched but nothing resumed. Re-checked without a GPU:
+  `--selftest`, plus mock-server runs for clean (exit 0), corrupted (exit 1, positioned
+  snippets) and no-resume (exit 2). **Next: re-run the `base` arm — both shapes should now
+  show `t2_reused ≈ pt1 + ct1`; anything else is flagged by the client itself.**

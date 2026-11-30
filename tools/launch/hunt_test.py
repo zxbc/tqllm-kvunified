@@ -19,13 +19,27 @@ are checked, because the canary lives in the user message (ground truth
 independent of the model's turn-1 output) and turn 1's tool arguments are
 compared too.
 
+The assistant's turn-1 reply is echoed back in full — content,
+reasoning_content, the tool calls verbatim (raw arguments string), plus one
+role:tool result message per call: the shape a real client (opencode) sends,
+so the server's rendering of the history matches the tokens the model
+generated and turn 2 resumes at the live end. Without that, turn 2's prompt
+diverges right after the first user message, and a park arm never resumes
+(the park only holds the live end): it re-prefills from 0 and "passes"
+trivially. --echo stub restores the old short echo, for A/B only.
+
+Each run also self-checks its resume from the telemetry (timings.prompt_reused
+vs the stored conversation length). A run whose turn 2 did not resume is
+flagged, not counted as a pass. Exit codes: 0 every turn matched and the
+resume happened, 1 a mismatch (garble), 2 everything matched but no run
+resumed (inconclusive). Stdlib only.
+
   python3 hunt_test.py --selftest                    # offline logic check, no server
   python3 hunt_test.py                                # live-resume arm (default url below)
   python3 hunt_test.py --side 1 --tag base-park      # park round-trip arm
   python3 hunt_test.py --side 1 --tag nocache       # cache-off control
 
-Prints one summary line per run, a table at the end, and the exit code is 0
-only if every turn of every run matched. Stdlib only.
+Prints one summary line per run and a table at the end.
 """
 
 import argparse
@@ -112,6 +126,55 @@ def turn2_user(mode):
                 "byte for byte, completely unchanged from step 1.\n"
                 "After saving, reply with the single word: saved")
     return "Now write out the remembered text between <CANARY> and </CANARY>, byte for byte, nothing else."
+
+
+def build_echo(m1, mode="full"):
+    """(assistant message, tool-result messages) echoing turn 1's reply back.
+
+    full: content, reasoning_content (when present) and the tool calls
+    verbatim (the raw arguments string, untouched), plus one role:tool result
+    per call — the shape a real client sends. If the server re-renders that
+    history token-identically to what the model generated, the turn-2 prompt
+    matches the stored conversation all the way to the live end.
+    stub: only {"role": "assistant", "content": ...} (the old behaviour)."""
+    a1 = {"role": "assistant", "content": m1.get("content") or ""}
+    results = []
+    if mode != "full":
+        return a1, results
+    rc = m1.get("reasoning_content")
+    if isinstance(rc, str) and rc:
+        a1["reasoning_content"] = rc
+    tcs = [tc for tc in (m1.get("tool_calls") or [])
+           if isinstance(tc, dict) and isinstance(tc.get("function"), dict)
+           and tc["function"].get("name")]
+    if tcs:
+        a1["tool_calls"] = [
+            {"id": tc.get("id") or ("call_%d" % i),
+             "type": tc.get("type") or "function",
+             "function": {"name": tc["function"]["name"],
+                          "arguments": tc["function"].get("arguments") or "{}"}}
+            for i, tc in enumerate(tcs)]
+        for tc in a1["tool_calls"]:
+            results.append({"role": "tool",
+                            "tool_call_id": tc["id"],
+                            "name": tc["function"]["name"],
+                            "content": "ok"})
+    return a1, results
+
+
+def resume_verdict(pt1, ct1, t2r):
+    """Classify turn 2's resume from the telemetry.
+
+    pt1/ct1: turn 1's prompt/completion tokens; the stored conversation is
+    pt1 + ct1 tokens long, and its live end is the only boundary a park holds.
+    t2r: turn 2's timings.prompt_reused (the resume boundary)."""
+    if t2r is None or pt1 is None or ct1 is None:
+        return "no-tel"
+    if t2r >= pt1 + ct1 - 4:
+        return "live-end"
+    if t2r >= pt1 - 12:
+        return "prompt-end"
+    return "none" if t2r <= 0 else "shallow=%d" % t2r
 
 
 def http_json(url, payload=None, token=None, timeout=3600):
@@ -224,7 +287,12 @@ def run_one(args, run):
         got = extract_plain(m1)
         out["t1"] = compare(str(len(canary.splitlines())), got.strip()) if got.strip().isdigit() else \
             ("note", 0, ["turn 1 line-count reply: %r" % got[:120]])
-    msgs.append({"role": "assistant", "content": m1.get("content") or ""})
+    a1, tool_results = build_echo(m1, args.echo)
+    msgs.append(a1)
+    msgs.extend(tool_results)
+    print("  run %d: echo a1: content=%dB reasoning=%dB tool_calls=%d (%s)" % (
+        run, len(a1.get("content") or ""), len(a1.get("reasoning_content") or ""),
+        len(a1.get("tool_calls") or []), args.echo))
 
     # the side requests displace the conversation (one slot: it is parked whole)
     for s in range(args.side):
@@ -240,6 +308,11 @@ def run_one(args, run):
     c2 = r2["choices"][0]
     m2 = c2.get("message") or {}
     out["tel"]["t2"] = telemetry(r2, c2)
+    pt1, ct1 = out["tel"]["t1"][0], out["tel"]["t1"][1]
+    out["resume"] = resume_verdict(pt1, ct1, out["tel"]["t2"][2])
+    stored = None if pt1 is None or ct1 is None else pt1 + ct1
+    print("  run %d: t2 resume: %s (reused=%s, stored conversation=%s)"
+          % (run, out["resume"], out["tel"]["t2"][2], stored))
     if tool_mode:
         got, err = extract_tool_content(m2)
         if got is None:
@@ -263,6 +336,8 @@ def main():
     ap.add_argument("--base-url", default="http://127.0.0.1:8080", help="server root (default: localhost:8080)")
     ap.add_argument("--runs", type=int, default=3, help="conversations to run (default 3)")
     ap.add_argument("--side", type=int, default=0, help="side requests between the turns (0: none; 1: park round trip)")
+    ap.add_argument("--echo", choices=["full", "stub"], default="full",
+                    help="turn 1 reply echoed back for turn 2: full (default, real-client shape) or stub (old short echo)")
     ap.add_argument("--canary-kb", type=int, default=4, help="canary size in KiB (default 4)")
     ap.add_argument("--mode", choices=["tool", "plain"], default="tool",
                     help="tool: turn 2 re-emits via write_file (default); plain: in the reply body")
@@ -308,15 +383,25 @@ def main():
                 print("      %s" % s)
         print("  t1: %s\n  t2: %s\n  (%.1fs)" % (fmt_tel(out["tel"]["t1"]), fmt_tel(out["tel"]["t2"]), out["secs"]))
 
-    print("\n%-5s %-5s %-12s %-12s %-9s %-10s" % ("run", "side", "t1", "t2", "t1_reused", "t2_reused"))
+    print("\n%-5s %-5s %-12s %-12s %-10s %-11s %-10s" %
+          ("run", "side", "t1", "t2", "resume", "t1_reused", "t2_reused"))
     ok = True
     for out in results:
         t1 = out["t1"][0]
         t2 = out["t2"][0]
         ok = ok and t1 in ("pass", "pass-ws") and t2 in ("pass", "pass-ws")
-        print("%-5d %-5d %-12s %-12s %-9s %-10s" %
-              (out["run"], out["side"], t1, t2, out["tel"]["t1"][2], out["tel"]["t2"][2]))
+        print("%-5d %-5d %-12s %-12s %-10s %-11s %-10s" %
+              (out["run"], out["side"], t1, t2, out["resume"],
+               out["tel"]["t1"][2], out["tel"]["t2"][2]))
+    resumed = [o for o in results if o["resume"] in ("live-end", "prompt-end")]
     print("\n%s (tag=%s)" % ("ALL MATCH" if ok else "MISMATCHES FOUND", args.tag or "-"))
+    if ok and not resumed:
+        print("WARNING: no run resumed (t2_reused was 0 or absent) — the arm tested a cold")
+        print("re-prefill, not the resume path. Inconclusive; see the echo line above.")
+        sys.exit(2)
+    if ok and len(resumed) < len(results):
+        print("WARNING: %d of %d run(s) did not resume; their matches are trivial."
+              % (len(results) - len(resumed), len(results)))
     sys.exit(0 if ok else 1)
 
 
@@ -350,6 +435,36 @@ def selftest():
 
     plain = "noise <CANARY>\n" + c1 + "\n</CANARY> tail"
     assert extract_plain({"content": plain}) == c1, "plain extraction"
+
+    # full echo: content, reasoning and the tool call verbatim, plus a tool result
+    m = {"content": "saved", "reasoning_content": "think",
+         "tool_calls": [{"id": "c1", "type": "function",
+                         "function": {"name": "write_file", "arguments": '{"a": 1}'}},
+                        {"id": None}]}  # the nameless entry is dropped
+    a1, results = build_echo(m, "full")
+    assert a1["content"] == "saved" and a1["reasoning_content"] == "think"
+    assert a1["tool_calls"] == [{"id": "c1", "type": "function",
+                                 "function": {"name": "write_file", "arguments": '{"a": 1}'}}], a1
+    assert results == [{"role": "tool", "tool_call_id": "c1",
+                        "name": "write_file", "content": "ok"}], results
+    # no reasoning, no calls: just the content
+    a1, results = build_echo({"content": "42"}, "full")
+    assert a1 == {"role": "assistant", "content": "42"} and results == []
+    # null content, no calls
+    a1, results = build_echo({}, "full")
+    assert a1 == {"role": "assistant", "content": ""}
+    # stub: the old short echo, no results
+    a1, results = build_echo(m, "stub")
+    assert a1 == {"role": "assistant", "content": "saved"} and results == []
+
+    # resume verdicts: pt1=3180, ct1=2781 (the observed production numbers)
+    assert resume_verdict(3180, 2781, 5961) == "live-end"
+    assert resume_verdict(3180, 2781, 5957) == "live-end"    # 4-token slack
+    assert resume_verdict(3180, 2781, 5956) == "prompt-end"  # no live-end boundary hit
+    assert resume_verdict(3180, 2781, 3175) == "prompt-end"  # the observed live-arm resume
+    assert resume_verdict(3180, 2781, 0) == "none"
+    assert resume_verdict(3180, 2781, 37) == "shallow=37"
+    assert resume_verdict(None, None, None) == "no-tel"
     print("SELFTEST OK")
 
 
