@@ -5,224 +5,75 @@
   </picture>
 </p>
 
-# tqLLM
+# tqLLM — branching conversations
 
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-davidytan2000-BD5FFF?logo=buymeacoffee&logoColor=white)](https://www.buymeacoffee.com/davidytan2000) [![GoFundMe](https://img.shields.io/badge/GoFundMe-support%20TQLLM-00B964?logo=gofundme&logoColor=white)](https://gofund.me/0f79d4274)
+A fork of [tqLLM](https://github.com/turbo-tan/tqllm) that shares the K/V cache across branching
+conversations. A chat and its side requests — a subagent with its own system prompt, a side question,
+an alternative reply — share one long prefix (the system prompt, the history, the task); today each
+re-reads that prefix from scratch, so a side request's time-to-first-token is a full prefill of the
+shared history. This fork shares the computed K/V so each request pays only for its own suffix. Every
+addition is opt-in and off by default; with nothing enabled the server behaves exactly as upstream.
 
-C++ inference for supported Qwen models and TurboQuant GGUF weights on NVIDIA GPUs (CUDA) and Apple Silicon (Metal),
-with an OpenAI-compatible HTTP server.
+## Branching K/V — fork instead of re-prefill
 
-[Quick start](docs/guides/quickstart.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [Credits](docs/CREDITS.md)
-
-**New in [1.8.3](https://github.com/turbo-tan/tqllm/releases/tag/v1.8.3)** ([all changes](CHANGELOG.md)):
-
-![tqLLM 1.8.1](https://tqllm.com/assets/tqllm-1.8.1.png)
-
-- **Inkling-2-Mini, raced on our own boxes with the same prompts** (Tech2Wild's `bench_inkling.py`, both engines with
-  DFlash2, 1.8.1): RTX 3090 against project-maya 1.1.80, math +25 %, coding +7 %; RTX 5060 Ti 4.6-6.3x 1.7.0.
-  [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v1.8.1).
-- **1.8.3:** the first drafted reply runs at full speed when the experts do not all fit on the card (RTX 3090, 131K
-  context: 65-78 -> 179-181 tok/s, #106); dense kernels fixed to tensor cores, so a restart keeps the greedy text (#105);
-  Mac experts faster (M5 Pro, five prompts: 76.0 -> 79.3 tok/s exact).
-- **1.8.2:** with thinking off the reply ends with the answer.
-- **1.8.1:** tqserve drafts with verify windows chosen from the drafts' confidences; `enable_thinking: false` opens the
-  answer directly; `pip install tqllm` on Linux (RTX 30 / 40 / 50 and GB10, driver 580+) and `pip install "tqllm[mlx]"`
-  on macOS 26.
-- **1.8.0:** Inkling-2-Mini drafting with DFlash2 (`-md FOLDER`), verified on tensor cores so drafted output equals
-  plain output; TQT expert files for 16 GB cards ([YTan2000/Inkling-2-Mini-TQT](https://huggingface.co/YTan2000/Inkling-2-Mini-TQT));
-  exact conversation reuse. [Inkling guide](docs/models/inkling2.md).
-
-Flash-Next setup (RTX 30 or newer with 24 GB and 64 GB RAM, or a GB10):
-[YTan2000/Qwen3.8-Flash-Next-tqLLM](https://huggingface.co/YTan2000/Qwen3.8-Flash-Next-tqLLM).
-[Benchmarks](docs/BENCHMARKS.md).
-
-## Branching conversations: KV sharing (this fork)
-
-Agentic serving re-prefills the same long history over and over: every side request a
-conversation spawns (a subagent, a side question, an alternative reply) re-reads the whole
-shared prefix from scratch. This fork adds an opt-in **branching K/V**: when a request's
-prompt matches another conversation's stored prefix up to a kept turn boundary, the server
-forks the branch into a free slot and aliases the shared K/V pages instead of re-prefilling
+When a request's prompt matches another conversation's stored prefix up to a kept turn boundary, the
+server forks the branch into a free slot and **aliases the shared K/V pages** instead of re-prefilling
 them. The branch computes only the suffix after the shared prefix; the parent keeps its state
-untouched; a fork costs one partial page (at most 256 positions) plus the recurrent state at
-the fork point.
+untouched.
 
-- **Opt-in, off by default** — set `TQLLM_KV_SHARE=on`; nothing changes until you do.
-- **Needs `--kv-store paged`** (or `tiered`): the flat store is one page the whole
-  conversation rewrites, so it cannot share. The load refuses with the conflicting option
-  named. Incompatible with `--kv-compact` (TqCache rewrites old rows in place).
-- A request only forks when it shares a kept turn boundary of at least 4096 tokens with an
-  idle conversation; a request whose divergence comes before every kept position of its
-  parent (e.g. a new single-turn question with a short shared system prompt) prefills from
-  the start.
-- A fork needs the parent's slot plus one free slot for the branch: run with headroom in
-  `--np`. With `--np 1` nothing forks (there is no second slot) — but a single slot still keeps
-  conversations: a request that displaces the slot's conversation (a subagent with its own
-  system prompt, a side question) parks it whole, at its live end, and the conversation resumes
-  there when it returns, prefilling only what arrived in between. Size `--prompt-park-mb` above
-  one conversation's rows (roughly `tokens x 20 KB` at tq3) or the park refuses and the
-  conversation is re-read from its last kept boundary. The prompt cache must be on: at one slot
-  it is off by default, so pass `--prompt-cache on` (the load warns if it is missing).
+- **Opt-in:** set `TQLLM_KV_SHARE=on`.
+- **Needs `--kv-store paged`** (or `tiered`) and **two or more slots** (`--np`). The load refuses a
+  flat store or `--kv-compact` (TqCache rewrites old rows in place), naming the conflict.
+- A request only forks when it shares a kept boundary of **at least 4096 tokens** with an idle
+  conversation; a request that diverges before that prefills from the start.
+
+## The park — keep a conversation whole while it is out
+
+A request that displaces the slot's conversation (a subagent with its own system prompt, a side
+question) **parks** it whole, at its live end — every K/V row plus the recurrent state — into host
+memory. When the conversation returns, it **resumes there**, prefilling only what arrived in between.
+This is the cached context that makes re-prefill instant, and it works at any slot count, including
+`--np 1` where forking is impossible. Several conversations can be parked at once, and the server
+switches between them as they return.
+
+- Size the park above one conversation's rows: `--prompt-park-mb` must exceed roughly `tokens × 20 KB`
+  at tq3, or the park refuses and the conversation is re-read from its last kept boundary.
+- The prompt cache must be on; at one slot it is off by default, so pass `--prompt-cache on` (the load
+  warns if it is missing).
+
+## What it buys
+
+On a long conversation, a side request's time-to-first-token drops from "prefill the whole history" to
+"prefill the delta" — everything up to the kept boundary is reused byte-for-byte (shared pages are
+read-only and identical, so outputs are unchanged). The gain grows with the shared prefix and is largest
+exactly where agentic serving hurts: many short requests over one long shared conversation. A parked
+conversation resumes at its live end instead of re-reading its body — on the one-slot production
+geometry, continuing a chat after a subagent went from a full re-prefill to a ~0.3 s host→device
+restore. It does not speed up a cold first request, and it only engages between conversations the
+server can match.
+
+## Enable it
 
 ```sh
 TQLLM_KV_SHARE=on tqserve --model models/model.gguf --kv-store paged \
-  --prompt-park 8 --prompt-park-mb 256 --context 32768 --np 4 --port 8086
+  --prompt-park 8 --prompt-park-mb 4096 --prompt-cache on --context 32768 --np 4 --port 8086
 ```
 
-The load prints what it chose: the `KV share: on` line, the K/V pool headroom (how many extra
-full-context conversations the pool holds beyond the slots), and the park byte budget. Forks
-log under `TQLLM_DEBUG=park` (`slot 1 forks slot 0's conversation at 6647`). `--prompt-park N`
-and `--prompt-park-mb M` size the host-side park for conversations whose K/V leaves the device
-pool.
+The load prints what it chose — the `KV share: on` line, how many extra full-context conversations
+the K/V pool holds beyond the slots, and the park byte budget. Forks and park/resume events log under
+`TQLLM_DEBUG=park` (`slot 1 forks slot 0's conversation at 6647`).
 
-What it buys in practice: on a long conversation, a side request's time-to-first-token drops
-from "prefill the whole history" to "prefill the delta" — everything up to the kept boundary
-is reused byte-for-byte (shared pages are read-only and identical, so outputs are unchanged).
-The gain grows with the shared prefix and is largest exactly where agentic serving hurts: many
-short requests over one long shared conversation. It does not speed up a cold first request,
-and it only engages between conversations the server can match.
-
-## Supported models
-
-Checked on the release build: the model loads and answers fixed questions correctly (1.7.0: Flash-Next and Inkling-2-Mini on RTX 3090 and DGX Spark / GB10, Inkling-2-Mini on an M5 Pro Mac).
-
-| Model | Files tqLLM loads | Hardware | 1.7.0 check |
-|---|---|---|---|
-| Qwen3.8-27B and fine-tunes (e.g. Qwopus3.8) | TQ3_4S, TQ_L / TQ4, K-quant and IQ GGUFs; EXL3 folders; DFlash2 and MTP drafters | NVIDIA, 16 GB and up; DGX Spark / GB10 | unit tests; model check from 1.6.0 |
-| Qwen3.8-27B on a Mac | mlx-community 4-bit, TQ_L, QSA files ([Mac guide](docs/guides/mac.md)) | Apple Silicon (48 GB tested) | unit tests; model check from 1.6.0 |
-| Inkling-2-Mini (26B looped MoE, 3.4B active) | the official checkpoint folder (NVFP4 / MXFP8 experts, BF16 dense) | NVIDIA 24 GB and up; DGX Spark / GB10; Apple Silicon (48 GB tested) | passed (exact KLD gate on 3090, GB10, M5 Pro) |
-| Qwen3.8-Flash-Next (125B MoE, 6B active) | `.tqfn` manifest over the public IQ3_S GGUF, tqLLM's own file, Unsloth Dynamic v3.1 GGUFs, NVIDIA NVFP4 experts | 24 GB GPU + 64 GB RAM; DGX Spark / GB10 | passed |
-| Qwen3.5 / Qwen3.6 27B | same formats as Qwen3.8-27B (same architecture) | NVIDIA | not re-run for 1.7.0 |
-| GLM-5.3-Flash, MiniMax-M3.1-Flash | GSQ GGUF; EXL3 folder ([guide](docs/guides/gb10-big-moe.md)) | one GB10, one request | not re-run for 1.7.0 |
-
-Not verified yet: Qwen3.5 / 3.6 mixture-of-experts GGUFs (`qwen35moe`, such as Qwen3.6-35B-A3B). The MoE models
-(Flash-Next, GLM-5.3-Flash, MiniMax) do not run on native Windows yet; use WSL 2 there.
-
-### How much GPU memory it uses
-
-Measured peak, tqLLM 1.6.0 Docker image, drafter on as shipped (DFlash2-TQ3, or the model's MTP head where marked),
-reasoning on. On NVIDIA cards the memory fit fills the free VRAM up to a small margin, so long contexts show close to
-the card's size; what does not fit (LM head, token embeddings, the oldest K/V) moves to system RAM, shown as host RAM.
-
-| Card | Model file | KV | Context x users | Peak VRAM | Host RAM |
-|---|---|---|---|---|---|
-| RTX 3090 24 GB | `Qwen3.8-27B-TQ3_4S-v2.gguf` | bf16 | 4K x 1 | 19.5 GiB | 1.6 GiB |
-| RTX 3090 24 GB | `Qwen3.8-27B-TQ3_4S-v2.gguf` | bf16 | 32K x 1 | 21.3 GiB | 1.7 GiB |
-| RTX 3090 24 GB | `Qwen3.8-27B-TQ3_4S-v2.gguf` | bf16 | 64K x 1 | 23.1 GiB | 8.1 GiB |
-| RTX 3090 24 GB | `Qwen3.8-27B-TQ3_4S-v2.gguf` | bf16 | 32K x 4 (`--context 131072 --np 4`) | 22.4 GiB | 12.1 GiB |
-| RTX 3090 24 GB | `Qwen3.8-27B-TQ_L-QSA.gguf`, MTP, `--qsa-from 49152` | bf16 | 4K x 1 | 19.0 GiB | 2.0 GiB |
-| RTX 3090 24 GB | `Qwen3.8-27B-TQ_L-QSA.gguf`, MTP, `--qsa-from 49152` | bf16 | 140K x 1 | 23.1 GiB | 12.6 GiB |
-| RTX 3090 24 GB | `Qwen3.8-27B-TQ_L-QSA.gguf`, `--qsa-from 49152` | t4kv | 256K x 1 | 23.3 GiB | 8.7 GiB |
-| 16 GB (RTX 3090 held to 16,203 MiB free) | `Qwen3.8-27B-TQ_XS.gguf` | tq3 | 4K x 1 | 15.1 GiB | 3.8 GiB |
-| 16 GB (RTX 3090 held to 16,203 MiB free) | `Qwen3.8-27B-TQ3_4S-v2.gguf` | tq3 | 16K x 1 | 15.1 GiB | 4.2 GiB |
-| 16 GB (RTX 3090 held to 16,203 MiB free) | `Qwen3.8-27B-TQ_XS.gguf` | tq3 | 200K x 1 | 14.8 GiB | 6.5 GiB |
-| 16 GB (RTX 3090 held to 16,203 MiB free) | `Qwen3.8-27B-TQ_XS.gguf` | tq3 | 256K x 1 (TqCache) | 15.1 GiB | 7.1 GiB |
-| 16 GB (RTX 3090 held to 16,203 MiB free) | `Qwen3.8-27B-TQ_XS.gguf` | tq3 | 32K x 4 | 15.3 GiB | 5.5 GiB |
-| GB10 / DGX Spark (unified) | `Qwen3.8-27B-TQ3_4S-v2.gguf` | bf16 | 4K x 1 | 22.2 GiB total | (same memory) |
-| GB10 / DGX Spark (unified) | `Qwen3.8-27B-TQ3_4S-v2.gguf` | bf16 | 128K x 1 | 30.3 GiB total | (same memory) |
-| GB10 / DGX Spark (unified) | `Qwen3.8-27B-TQ3_4S-v2.gguf` | bf16 | 32K x 4 | 31.7 GiB total | (same memory) |
-| GB10 / DGX Spark (unified) | Flash-Next, `flashnext.tqfn` (public IQ3_S), MTP | default | 32K x 1 | 67.7 GiB total | (same memory) |
-| GB10 / DGX Spark (unified) | Flash-Next, `flashnext.tqfn` (public IQ3_S), MTP | default | 32K x 4 | 71.6 GiB total | (same memory) |
-
-Not measured yet: a real 16 GB card (the 16 GB rows are an RTX 3090 with the rest of its memory held), 12 GB cards
-and Flash-Next on a 24 GB card (both need 64 GB of system RAM; the test PC has 32 GB), and Macs.
-How: `nvidia-smi` every 200 ms through load, one short chat and prompts filling about 85 % of each slot's context,
-minus the idle baseline; host RAM is the drop in available system memory. On GB10 the total is that drop alone.
-RTX 3090 driver 615.71.09, image `ytan2000/tqllm:1.6.0` (engine 933dc6f), 2026-11-15.
-
-## See what your model is doing
-
-Watch prefill, output rates and hardware use in one view. Both rates stay in the
-same request card. Open `http://localhost:8086/` or `/monitor` on the API port.
-No frontend build, extra service or second port is required.
-
-![Prefill and output rates together in the tqLLM monitor](docs/demos/monitor/completed.png)
-
-<details>
-<summary>Watch the 50-second monitor walkthrough</summary>
-
-[![Monitor usage recording](docs/demos/monitor/walkthrough.gif)](docs/demos/monitor/walkthrough.mp4)
-
-20-second preview above; [full video and step-by-step instructions](docs/demos/monitor/README.md).
-Recorded with a real model. The local hostname is hidden; telemetry is unmodified.
-
-</details>
-
-## Run locally
-
-On a Mac (Apple Silicon, macOS 15 or newer):
+The repo ships container build and launch scripts that turn the feature on:
 
 ```sh
-curl -fsSL https://tqllm.com/install.sh | bash   # or: brew install turbo-tan/tap/tqllm
-tqllm                                # starts the server in the background; the first run downloads the model and drafter
-tqllm stop                           # stops it (log: ~/.cache/tqllm/server.log)
-tqllm claude                         # Claude Code pointed at the local server (or: tqllm codex)
+bash tools/launch/build-server.sh    # -> build/tqserve, built for this GPU
+bash tools/launch/run-server.sh      # branch sharing on, one slot, 242k context
 ```
 
-More in the [Mac guide](docs/guides/mac.md); on Windows see the [Windows guide](docs/guides/windows.md). The steps below are for Linux with an NVIDIA GPU. Place a supported Qwen GGUF at
-`models/model.gguf`, then build from source:
+## Upstream: tqLLM
 
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native
-cmake --build build --target tqserve -j4
-./build/tqserve --model models/model.gguf --port 8086
-```
-
-Open **[localhost:8086](http://localhost:8086/)** for the monitor. Applications use
-the same server at `http://localhost:8086/v1`.
-
-No compiler on the host, or a container-only setup? The repo ships a container build and a launcher for the
-server it produces:
-
-```sh
-bash tools/launch/build-server.sh    # -> build/tqserve, built for this GPU (the checkout is mounted read-only)
-bash tools/launch/run-server.sh      # port 8080: one slot, 242144 tokens, branch sharing on
-```
-
-Both take their settings from their headers (`NP`, `SLOT_CTX`, `MODELS`, `PARK_MB`, `PORT`, `ARCH`, ...).
-
-Prefer Docker? The prebuilt image (x86-64 and arm64) runs the same server:
-
-```sh
-docker run --rm --gpus all -p 127.0.0.1:8086:8086 -v "$PWD/models:/models:ro" --entrypoint tqserve \
-  ghcr.io/turbo-tan/tqllm:latest --model /models/model.gguf --host 0.0.0.0 --port 8086
-```
-
-`latest` is the newest release; use a version tag such as `1.6.0` to pin one. Or build it locally with `docker compose up --build`. See [installation and requirements](docs/guides/quickstart.md).
-
-Two or more machines with the same model? Start a normal server on each, then point one at the others; it becomes the
-single address and sends each request to the box that will answer first (and a conversation back to the box that holds it):
-
-```sh
-./build/tqserve --model models/model.gguf --np 8 --port 8086 --host 0.0.0.0                 # box 2
-./build/tqserve --model models/model.gguf --np 8 --port 8086 --peer http://box2:8086         # box 1: use this one
-```
-
-## Choose your next step
-
-| You want to... | Read |
-|---|---|
-| Pick the model and flags for your GPU (16 / 24 / 32 GB, GB10, measured speeds) | [Choose a setup](docs/guides/choose-your-setup.md) |
-| Run on a Mac (Apple Silicon, Metal) | [Mac](docs/guides/mac.md) |
-| Download a model and add a drafter | [DFlash2 and MTP](docs/guides/speculative-decoding.md) |
-| Run MiniMax-M3.1-Flash or GLM-5.3-Flash on a DGX Spark / GB10 | [Big MoE models on one GB10](docs/guides/gb10-big-moe.md) |
-| Run on an RTX 5090 (numbers, what is automatic) | [RTX 5090](docs/guides/rtx-5090.md) |
-| Use a local coding agent | [Agent setup](docs/guides/coding-agents.md) |
-| Serve several users or tune memory | [Server options](docs/reference/options.md) |
-| Run a longer context | [TqCache](docs/guides/long-context.md) |
-| Understand TQ3, TQ4 and compatible formats | [Weight formats](docs/reference/formats.md) |
-| Inspect latency, compare requests and extend the dashboard | [Monitor guide](docs/MONITOR.md) |
-
-## Contribute and credits
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing and contribution
-requirements, and [the architecture guide](docs/ARCHITECTURE.md) for the source map.
-
-Built on work from Qwen, ggml/llama.cpp, Google Research, z-lab, Tom Turney,
-spiritbuun, turboderp ([ExLlamaV3](https://github.com/turboderp-org/exllamav3): the trellis format and kernels behind
-X3 and our EXL3 support), [@Scoobylolo](https://github.com/Scoobylolo) (the TQV-12 and TQT weight formats, their
-quantisers and guides: #56, #59, #61) and the contributors listed in [Credits](docs/CREDITS.md).
-Third-party notices remain in [NOTICE](NOTICE). Thank you to our community testers.
-
-tqLLM is created by David Y. Tan and licensed under Apache-2.0: if you copy or redistribute it, keep the
-[NOTICE](NOTICE) file's credit with your copy. Model weights and third-party components retain their own licences.
+This is a fork of [tqLLM](https://github.com/turbo-tan/tqllm) — C++ inference for Qwen models on
+NVIDIA GPUs (CUDA) and Apple Silicon (Metal) with an OpenAI-compatible HTTP server. See the upstream
+repo for the full feature set, supported models, weight formats, GPU memory usage, the monitor, and
+setup guides. The `docs/` here are the upstream docs at the base version (1.8.4); build and serve this
+fork the same way, then add the flags above.
