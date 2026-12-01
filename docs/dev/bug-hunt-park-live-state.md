@@ -14,7 +14,7 @@ production setup: the side request displaces the slot and the park is supposed t
 ## Reproduction
 
 `/tmp/opencode/repro5.py` (key repro) and `/tmp/opencode/repro6.py` (control), against the live server
-(`http://<test-server>:8080`, np=1, paged KV, `tq3`, drafter, 242144 context):
+(the live test server on port 8080; np=1, paged KV, `tq3`, drafter, 242144 context):
 
 | step | reuse | out | result |
 |---|---|---|---|

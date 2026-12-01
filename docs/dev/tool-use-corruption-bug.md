@@ -9,7 +9,7 @@ otherwise: both are fluent-wrong output that only appears once a conversation ha
 
 ## Symptom
 
-Session "Jellyfish animation" (`the session`, read via `session.messages`):
+A chat session about a jellyfish animation (read via `session.messages`):
 turn 1 is clean; turn 2 ("zoom in to one jellyfish and use vision critique") writes files with
 garbled tool-call arguments — `359` where `cam` / `1` belongs, missing quotes, `in23 batches`.
 The tokens are valid vocabulary tokens; the *content* is wrong, and the surrounding text is

@@ -24,7 +24,7 @@ is fluent; there is no mojibake.
 
 ## Reproduction
 
-Server: `http://<test-server>:8080`, `--np 1`, paged KV, `tq3`, drafter, 242144 context. Scripts in
+Server: the live test container on port 8080, `--np 1`, paged KV, `tq3`, drafter, 242144 context. Scripts in
 `/tmp/opencode`:
 
 - `repro5.py`: turn 1 (`const a = 1;`), a side request that displaces the single slot, turn 2

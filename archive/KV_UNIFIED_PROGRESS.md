@@ -20,8 +20,8 @@ The spec path (what serving and `qwen35_paged` use) verifies and never reaches `
 `attn_split_k` is compile-checked only until this run.
 
 **Model finding (the "27B-TQ on the host" assumption was wrong twice):** the host's production
-27B is `~/models/Qwen3.8-27B-UD-IQ4_XS.gguf` (llama.cpp-style UD quant of the local
-fork), and the `YTan2000/Qwen3.8-27B-TQ` files are TQ3 / TQ4 — tqLLM-only GGUF types 301 / 300
+27B is the local llama.cpp-style UD quant of the fork's weights
+(`Qwen3.8-27B-UD-IQ4_XS.gguf`), and the `YTan2000/Qwen3.8-27B-TQ` files are TQ3 / TQ4 — tqLLM-only GGUF types 301 / 300
 ("TQ3 (3.125 bpw) and TQ4 (4.125)", per the repo README), *not* TQ3_4S (type 46). Neither reaches
 `attn_split_k`. The right file is `Qwen3.8-27B-TQ3_4S-v2.gguf` from
 `YTan2000/Qwen3.8-27B-TQ3_4S` (14,495,191,008 B, sha256 `52ef4a8b947aeb9b4df1d0478b03999380e963aa1151f4bd079973f2fdb64074`;
@@ -686,7 +686,7 @@ The model-agnostic pool work of the design doc — fully CPU-testable, so no hos
 The sandbox has no `nvcc` / GPU: the qwen35 engine and all kernels compile only with `TQLLM_CUDA=ON`, so every
 increment is verified on the GPU host.
 
-- The sandbox stages two things in the openchamber bind mount (host: `<openchamber bind mount>/`):
+- The sandbox stages two things in the openchamber bind mount (a host directory synced with the sandbox):
   `kvunify-src.tar.gz` (the whole tree, no `.git` / `build`) and `kv-unified-build-test.sh`. The user runs the
   script on the host: `bash kv-unified-build-test.sh` (it defaults `DOCKER=podman`).
 - The script unpacks the tarball to `~/kvunify/src`, builds with the repo's own base image
